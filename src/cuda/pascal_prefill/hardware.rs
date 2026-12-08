@@ -1,6 +1,7 @@
 use anyhow::{Context, ensure};
 use cudarc::driver::{CudaFunction, CudaStream, PushKernelArg};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::TILES;
 use super::launch::{Options, Request, prefill};
@@ -46,7 +47,7 @@ fn rs04_b_checks_pascal_tiled_prefill() -> anyhow::Result<()> {
 }
 
 fn check_case(
-    stream: &CudaStream, functions: &HashMap<String, CudaFunction>, request: Request,
+    stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, request: Request,
     gated: bool, extreme: bool,
 ) -> anyhow::Result<()> {
     let Request { start, queries, nh, nkv, hd, scale } = request;
@@ -214,7 +215,7 @@ fn check_case(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_256(
-    stream: &CudaStream, functions: &HashMap<String, CudaFunction>, request: Request,
+    stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, request: Request,
     q: &cudarc::driver::CudaSlice<f32>, k: &cudarc::driver::CudaSlice<u16>, v: &cudarc::driver::CudaSlice<u16>,
     gate: Option<&cudarc::driver::CudaSlice<f32>>, step: &cudarc::driver::CudaSlice<i32>,
 ) -> anyhow::Result<Vec<f32>> {
