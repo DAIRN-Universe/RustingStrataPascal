@@ -14,6 +14,12 @@ fn memory_ops_round_trip() {
         assert_eq!(g.get::<f32>(&b, 0, 4).unwrap(), [0.0, 1.0, 2.0, 3.0]);
         g.memset(&a).unwrap();
         assert_eq!(g.get::<f32>(&a, 0, 8).unwrap(), [0.0; 8]);
+        // A slice clears only its own bytes (issue 348: Vulkan cleared the whole buffer and wiped the experts).
+        g.put(&[1u8; 32], &a, 0).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 8, 14, a.clone())).unwrap();
+        let mut want = [1u8; 32];
+        want[8..22].fill(0);
+        assert_eq!(g.get::<u8>(&a, 0, 32).unwrap(), want, "{bk}");
         assert!(g.put(&[0f32; 9], &a, 0).is_err(), "a copy past the end must fail");
         let (free, total) = g.mem_info().unwrap();
         assert!(free > 0 && free <= total);
@@ -231,6 +237,44 @@ fn gemm_speed() {
                     println!("gemm_speed {bk} {rows}x{cols} n {n:2} {}: {us:7.1} us, {:5.0} GB/s", if flag == 0 { "plain  " } else { "batched" }, data.len() as f64 / us / 1e3);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20; // 1 MiB (> RING_MIN so htod exercises host_is_pinned)
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let pinned = g.pin_host_rw(&dst).unwrap();
+        if bk == "cuda" {
+            assert!(pinned, "cuda pin_host_rw must succeed on host Vec");
+            // Re-pinning the same range must hit the existing (addr, len) record without overflow or error.
+            assert!(g.pin_host_rw(&dst).unwrap());
+        }
+        let dev = g.alloc(len).unwrap();
+        // Exercise htod from the pinned rw buffer too (checks host_is_pinned on self.pinned).
+        g.htod(&dst, &dev, 0).unwrap();
+        g.htod(&src, &dev, 0).unwrap();
+        g.dtoh_async(&dev, 0, &mut dst).unwrap();
+        g.sync().unwrap();
+        assert_eq!(dst, src, "{bk} dtoh_async roundtrip mismatch");
+        g.unpin_host(&dst);
+
+        assert!(!g.beside_active(), "{bk} beside_active outside beside");
+        if g.beside_overlaps() {
+            g.beside(&mut || {
+                assert!(g.beside_active(), "{bk} beside_active in outer beside");
+                g.beside(&mut || {
+                    assert!(g.beside_active(), "{bk} beside_active in nested beside");
+                    Ok(())
+                })?;
+                assert!(g.beside_active(), "{bk} beside_active restored after nested beside");
+                Ok(())
+            }).unwrap();
+            g.beside_join().unwrap();
+            assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
         }
     }
 }

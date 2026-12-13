@@ -65,7 +65,8 @@ unsafe impl Plain for u64 {}
 /// Pointer arguments are device addresses; strides are in floats unless named otherwise.
 /// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
 /// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (hipSetDevice runs once, in `Gpu::new`), so a split over two cards would run both layers on the first one.
+/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
+/// cards would run both layers on the first one.
 pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
     if kind == Some("hip") && devices.len() > 1 {
         anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
@@ -169,6 +170,28 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
+/// as it was before the floor existed. The command line turns it off when the flag is not given, so a run that never
+/// asked for a margin loads the slots and budgets it always did; a margin the user gave is held everywhere.
+pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+/// See `set_margin_floor`.
+pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
+/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
+/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
+    if bytes + margin <= free { return Ok(()) }
+    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+        the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
+    Ok(())
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -180,6 +203,10 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
+    /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
+    /// default, sets no floor. Backends that do not check it ignore it.
+    fn set_vram_margin(&self, _bytes: usize) {}
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
@@ -233,6 +260,8 @@ pub trait Backend: Send {
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
+    /// Whether the stream is recording a graph right now: no synchronous call may be issued inside one.
+    fn capturing(&self) -> bool { false }
     /// Free every recorded graph, after buffers they use were replaced (a slot's KV cache grew).
     fn graph_clear(&self) -> anyhow::Result<()> { Ok(()) }
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
@@ -747,6 +776,18 @@ pub trait Backend: Send {
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    /// MiniCPM5's biased selection and unbiased normalized weights for prefill rows.
+    fn minicpm5_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// MiniCPM5 selects sigmoid router scores plus bias, but weights the chosen experts with the unbiased scores.
+    fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
+    fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`
@@ -831,7 +872,17 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, device_order};
+    use super::{check_devices, check_margin, device_order};
+
+    /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
+    #[test]
+    fn margin_floor_lets_small_buffers_dip_into_half_the_margin() {
+        const M: usize = 1 << 20;
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
 
     #[test]
     fn hip_refuses_a_device_split_and_nothing_else() {

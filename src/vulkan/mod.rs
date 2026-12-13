@@ -179,6 +179,11 @@ struct Inner {
     tsem: vk::Semaphore,
     mem: vk::PhysicalDeviceMemoryProperties,
     budget: bool,
+    /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
+    /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
+    freed: crate::hip::RecentFrees,
+    /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
+    margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
@@ -303,14 +308,17 @@ struct State {
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64 }
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
+        // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
+        if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
+        self.vk.freed.note(self.device_bytes);
     }
 }
 
@@ -572,7 +580,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -650,7 +658,8 @@ impl Inner {
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
-        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
+        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
+            && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
         let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
@@ -1008,7 +1017,7 @@ impl Vk {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr };
+        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
@@ -1154,7 +1163,26 @@ impl Backend for Vk {
         Ok(Box::new(v))
     }
 
-    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, DEVICE)?.0) }
+    /// Refuses, past the `--vram-margin` floor, before the driver would hand out the VRAM the desktop needs, as the HIP
+    /// backend does. `mem_info` counts what other processes hold when the driver has `VK_EXT_memory_budget`. Not on an
+    /// iGPU, whose device-local allocations fall back to host memory, and not under 1 MiB (short-lived scratch).
+    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
+        if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
+            let (free, _) = self.mem_info()?;
+            crate::backend::check_margin(bytes, free, margin)?;
+        }
+        Ok(self.buf(bytes, DEVICE)?.0)
+    }
+
+    fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
+
+    /// `STRATA_KV_HOST` on Vulkan: the K/V cache in host-visible memory (GTT on a discrete AMD card), which the
+    /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
+    /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
+    /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
+    /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
@@ -1244,11 +1272,22 @@ impl Backend for Vk {
     }
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
-        let mut st = self.0.st();
-        let (b, _) = st.find(dst.addr(), dst.len())?;
-        let cb = self.0.cb(&mut st)?;
-        unsafe { self.0.dev.cmd_fill_buffer(cb, b, 0, vk::WHOLE_SIZE, 0) };
-        self.0.barrier(cb, false);
+        // Only `dst`'s own bytes: it may be a slice of a larger buffer (the prefill slab at the top of the expert
+        // arena under --chunk dynamic), and filling the whole buffer wiped the resident experts.
+        let len = dst.len();
+        if len == 0 { return Ok(()); }
+        let tail = len % 4;
+        {
+            let mut st = self.0.st();
+            let (b, o) = st.find(dst.addr(), len)?;
+            ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
+            if len >= 4 {
+                let cb = self.0.cb(&mut st)?;
+                unsafe { self.0.dev.cmd_fill_buffer(cb, b, o, (len - tail) as u64, 0) };
+                self.0.barrier(cb, false);
+            }
+        }
+        if tail > 0 { self.htod(&[0u8; 3][..tail], dst, len - tail)?; }
         Ok(())
     }
 
@@ -1274,6 +1313,7 @@ impl Backend for Vk {
             unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
             let _ = p;
             heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+                .saturating_add(if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 })
         };
         let free = if self.0.igpu {
             let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
@@ -1306,16 +1346,22 @@ impl Backend for Vk {
 
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
-        {
+        let prev = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "beside inside a graph or batch");
             self.0.submit(&mut st, None, false)?;
             st.bwait = st.cval;
-            st.beside = true;
+            std::mem::replace(&mut st.beside, true)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
         }
-        let r = f();
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
         let mut st = self.0.st();
-        st.beside = false;
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
@@ -1393,7 +1439,7 @@ impl Backend for Vk {
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
-    fn int8_gemm(&self, ty: GgmlType) -> bool { crate::cuda::Gpu::mmq(ty) }
+    fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8_mutex(n, w.cols).lock().unwrap();
@@ -1607,10 +1653,26 @@ impl Backend for Vk {
         pos: usize, nt: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize,
     ) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill: unsupported hd={hd}");
-        self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
-            &q, &r, &sink, &gate, &kc, &vc, &kc_new, &vc_new, &bias, &out,
-            &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
-        ])
+        // A full layer (no kc_new) costs nt * (pos + nt) query-key pairs and grows past amdgpu's job timeout at a deep
+        // context (#338). Cut it into query slices, each its own submit, the way attn_prefill_m does; every query is
+        // independent, so the output is the same. kc_new reads rows relative to pos, so SWA chunks stay whole (their
+        // window bounds them anyway). STRATA_VK_ATTN_BUDGET overrides the pairs per slice, 0 turns slicing off.
+        let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
+        let per_slice = if budget == 0 || kc_new != 0 { nt } else { (budget / pos.saturating_add(nt).max(1)).max(1).min(nt) };
+        let sliced = per_slice < nt;
+        for t0 in (0..nt.max(1)).step_by(per_slice.max(1)) {
+            let n = per_slice.min(nt - t0);
+            let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
+            self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
+                &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd),
+                &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+            ])?;
+            if sliced {
+                let mut st = self.0.st();
+                self.0.submit(&mut st, None, false)?;
+            }
+        }
+        Ok(())
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);

@@ -1031,7 +1031,10 @@ fn moe_combine_seq_matches_cpu() {
             first_shared[shared as usize].get_or_insert_with(|| got.iter().map(|x| x.to_bits()).collect());
             bits.extend(got.iter().map(|x| x.to_bits()));
         }
-        match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk}: moe_combine_seq differs from the first backend") }
+        // HIP's expf rounds the shared gate differently in the last bit (#333): its shared half is held to the CPU
+        // tolerance above only. HIP opens last, so it is never the first backend.
+        let m = if bk == "hip" { t * n } else { bits.len() };
+        match &first { None => first = Some(bits), Some(f) => assert!(f[..m] == bits[..m], "{bk}: moe_combine_seq differs from the first backend") }
     }
 }
 
@@ -2151,6 +2154,99 @@ fn qsa_selection_orders_tied_blocks() {
     }
 }
 
+/// The QSA tile skip (CUDA): with a sparse mask the masked prefill loads and walks only the key tiles some row of the
+/// 64-query block can see. The warps skip every other tile anyway, so the output must be the full sweep's to the bit
+/// (`STRATA_QSA_TILE_SKIP=0`). Deep and shallow starts, a chunk that is not a multiple of 64 (padding rows), rows that
+/// see a few scattered blocks, rows that see whole words, rows that see nothing but their own block, and a block of
+/// rows that sees nothing. Only CUDA has the skip; on another backend both runs take the full sweep.
+#[test]
+fn attn_prefill_qsa_tile_skip_matches_full_sweep() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        for &(pos0, t, nh, nkv, hd) in &[(9000usize, 100usize, 16usize, 2usize, 256usize), (300, 64, 8, 2, 128), (5000, 130, 8, 1, 64)] {
+            let n = (pos0 + t) * nkv * hd;
+            let (kf, vf) = (xs(n), xs(n + 5)[5..].to_vec());
+            let (dk, dv) = (gpu.zeros::<u16>(n).unwrap(), gpu.zeros::<u16>(n).unwrap());
+            let step = up(gpu, &[pos0 as i32]);
+            let zero = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, pos0 + t, zero.addr(), hd).unwrap();
+            let q: Vec<f32> = xs(t * nh * hd + 3)[3..].iter().map(|v| 4.0 * v).collect();
+            let dq = up(gpu, &q);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mw = (pos0 + t).div_ceil(128);
+            let rows = t.next_multiple_of(64);
+            // Rows past `t` (padding) get bits too: the kernel reads them, so the tile list must include them.
+            let mut pat = vec![0u32; rows * mw];
+            let mut h = 0x9e37_79b9u32;
+            // The first 64-row block of the t = 130 case sees no tile at all (an all-zero mask): the block loads
+            // nothing and must still write what the full sweep writes.
+            let blank = if t > 128 { 64 } else { 0 };
+            for r in blank..rows {
+                let p = pos0 + r.min(t - 1);
+                let blocks = p / 4 + 1;
+                pat[r * mw + p / 128] |= 1 << ((p / 4) & 31);  // its own block
+                if r % 7 == 3 { continue; }  // a few rows see only their own block
+                for _ in 0..12 {
+                    h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+                    let b = (h as usize) % blocks;
+                    pat[r * mw + b / 32] |= 1 << (b % 32);
+                }
+                if r % 5 == 0 { pat[r * mw + (h as usize) % (p / 128 + 1)] = u32::MAX; }  // a whole word
+            }
+            let dpat = up(gpu, &pat);
+            let mut out = vec![];
+            for skip in ["0", "1"] {
+                unsafe { std::env::set_var("STRATA_QSA_TILE_SKIP", skip) };
+                let buf = gpu.zeros::<f32>(t * nh * hd).unwrap();
+                gpu.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, buf.addr(), step.addr(), t, nh, nkv, hd, scale,
+                    dpat.addr(), mw, 0, 0).unwrap();
+                out.push(down::<f32>(gpu, &buf));
+            }
+            unsafe { std::env::remove_var("STRATA_QSA_TILE_SKIP") };
+            let diff = out[0].iter().zip(&out[1]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(diff, 0, "{bk}: pos0 {pos0} t {t} hd {hd}: {diff} outputs differ from the full sweep in their bits");
+            assert!(out[1].iter().any(|v| *v != 0.0), "{bk}: pos0 {pos0} t {t}: nothing was written");
+        }
+    }
+}
+
+/// A prefill chunk (16 rows or more) scores with `qsa_score_s`; one row a call (decode) takes `qsa_score`. Both must
+/// give the same bits: every score, and so every cell list the select makes from them. Rows below and past `top`
+/// blocks, and chunks that leave a partial last `qsa_score_s` CTA.
+#[test]
+fn qsa_chunk_kernels_match_per_row_kernels() {
+    let (nbs, top) = (4096usize, 512usize);
+    let sst = 1 + 4 * top + 4;  // as the model sizes it: room for the partial last block of each row
+    let q_all = xs(40 * 512 + 11)[11..].to_vec();
+    let keys = xs(nbs * 128 + 29)[29..].to_vec();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        let pool = up(g, &keys);
+        // The first rows of the low start have `top` blocks or fewer (no selection), the later ones cross it.
+        for (rows, p0) in [(20usize, 4 * top - 8), (24, 4 * nbs - 31), (40, 3 * nbs + 5)] {
+            let q = up(g, &q_all[..rows * 512]);
+            let step = up(g, &[p0 as i32, 0]);
+            let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+            g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0).unwrap();
+            let (s_row, l_row) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+            for i in 0..rows {
+                g.qsa_select(q.addr() + (4 * 512 * i) as u64, pool.addr(), s_row.addr() + (4 * nbs * i) as u64,
+                    l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0).unwrap();
+            }
+            let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
+            let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            assert_eq!(diff, 0, "{bk}: {rows} rows from {p0}: {diff} scores differ in their bits");
+            assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0}: no score was written");
+            let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
+            for r in 0..rows {
+                let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
+                let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
+                assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
+            }
+        }
+    }
+}
+
 /// Decode attention with attention sinks and a sliding window: the sink adds one softmax logit with a zero value,
 /// and the window drops keys before `pos - win + 1`.
 #[test]
@@ -2267,6 +2363,60 @@ fn router_topk_sigmoid_matches_cpu() {
                 assert_eq!(gi, wi, "expert ids row {row}");
                 assert!((gv - wv).abs() <= 1e-5, "weight {gv} vs {wv} row {row}");
             }
+        }
+    }
+}
+
+/// MiniCPM5 ranks with a bias but weights with the unbiased sigmoid probabilities, and gates attention separately.
+#[test]
+fn minicpm5_cuda_router_and_gate_match_cpu() {
+    let (n, k, t) = (17usize, 4usize, 3usize);
+    let logits = xs(t * n);
+    let bias: Vec<f32> = (0..n).map(|i| ((i * 7 % n) as f32 - 8.0) * 0.12).collect();
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let g = &*gpu;
+        let (dl, db) = (up(g, &logits), up(g, &bias));
+        let table = up(g, &(0..n as i32).collect::<Vec<_>>());
+        let step = up(g, &[0i32, 1]);
+        let (ids, slots) = (g.zeros::<i32>(t*k).unwrap(), g.zeros::<i32>(t*k).unwrap());
+        let (weights, wh) = (g.zeros::<f32>(t*k).unwrap(), g.zeros::<f32>(t*k).unwrap());
+        g.minicpm5_moe_route(dl.addr(), db.addr(), n, k, 1.5, table.addr(), ids.addr(), weights.addr(), slots.addr(), wh.addr(),
+                             0, 0, 0, 0, step.addr(), t, 0, 0, 0).unwrap();
+        let (got_ids, got_slots) = (down::<i32>(g, &ids), down::<i32>(g, &slots));
+        let (got_w, got_wh) = (down::<f32>(g, &weights), down::<f32>(g, &wh));
+        let (prefill_ids, prefill_w) = (g.zeros::<i32>(t*k).unwrap(), g.zeros::<f32>(t*k).unwrap());
+        g.minicpm5_router_topk(dl.addr(), db.addr(), n, k, 1.5, prefill_ids.addr(), prefill_w.addr(), t).unwrap();
+        assert_eq!(down::<i32>(g, &prefill_ids), got_ids);
+        for (a, b) in down::<f32>(g, &prefill_w).iter().zip(&got_w) { assert!((a-b).abs() < 1e-6); }
+        for row in 0..t {
+            let p: Vec<f32> = logits[row*n..(row+1)*n].iter().map(|&v| 1.0/(1.0+(-v).exp())).collect();
+            let mut top: Vec<usize> = (0..n).collect();
+            top.sort_by(|&a, &b| (p[b]+bias[b]).total_cmp(&(p[a]+bias[a])).then(a.cmp(&b)));
+            top.truncate(k);
+            let sum: f32 = top.iter().map(|&i| p[i]).sum();
+            let mut want: Vec<_> = top.into_iter().map(|i| (i as i32, 1.5*p[i]/sum)).collect();
+            let mut got: Vec<_> = (0..k).map(|j| (got_ids[row*k+j], got_w[row*k+j])).collect();
+            want.sort_by_key(|x| x.0);
+            got.sort_by_key(|x| x.0);
+            for ((gi, gw), (wi, ww)) in got.iter().zip(&want) {
+                assert_eq!(gi, wi, "expert id row {row}");
+                assert!((gw-ww).abs() < 1e-5, "weight row {row}");
+            }
+        }
+        assert_eq!(got_ids, got_slots);
+        assert_eq!(got_w, got_wh);
+        // A missing scale means 1.0, and tiny probabilities use the same denominator clamp as decode.
+        let tiny = up(g, &vec![-30.0f32; t*n]);
+        g.minicpm5_router_topk(tiny.addr(), db.addr(), n, k, 0.0, prefill_ids.addr(), prefill_w.addr(), t).unwrap();
+        let expected = (1.0f32 / (1.0 + 30.0f32.exp())) / 6.103515625e-5;
+        for w in down::<f32>(g, &prefill_w) { assert!((w-expected).abs() < expected*1e-4, "tiny probability: {w} vs {expected}"); }
+        let x = xs(33);
+        let gate = xs(37)[4..].to_vec();
+        let (dx, dg) = (up(g, &x), up(g, &gate));
+        g.sigmoid_mul(dx.addr(), dg.addr(), x.len()).unwrap();
+        for ((a, &v), &z) in down::<f32>(g, &dx).iter().zip(&x).zip(&gate) {
+            assert!((a - v / (1.0 + (-z).exp())).abs() < 1e-6);
         }
     }
 }
