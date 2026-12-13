@@ -233,6 +233,7 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
@@ -264,6 +265,11 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.prefill_with_inner(tokens, between))
+    }
+
+    fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -314,6 +320,8 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        #[cfg(test)]
+        s.inject_stream_fault(super::StreamFault::ReadLogits)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -514,7 +522,8 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
-        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.check_stream_ready()?;
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
@@ -608,6 +617,8 @@ impl GpuModel<'_> {
     /// the jobs' slots are reset.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        self.check_stream_ready()?;
+        anyhow::ensure!(self.stream.is_none(), "batched slot prefill is unsupported with dense layer streaming");
         let r = self.prefill_slots_run(jobs, between);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
@@ -759,6 +770,9 @@ impl GpuModel<'_> {
         let mut pp = Pp::new(&**g)?;
         pf_prof::lead((tl1 - tl0).as_secs_f64(), (tl2 - tl1).as_secs_f64());
         let pos0 = self.pos;
+        if self.gpu.experimental_pascal() {
+            super::pascal::check_kv(self, toks.len())?;
+        }
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
         g.put(&[self.kv_row(self.pos) as i32, 0], &self.step_buf, 0)?;
@@ -845,6 +859,7 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            self.stage_stream_layer(il)?;
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -1017,6 +1032,8 @@ impl GpuModel<'_> {
                     } else {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
+                    #[cfg(test)]
+                    self.inject_stream_fault(super::StreamFault::AfterRecurrent(il))?;
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
                     probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
