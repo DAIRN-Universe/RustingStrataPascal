@@ -11,11 +11,13 @@
 - **`local/cuda-pascal`** содержит минимальную серию логических коммитов поверх `main` (архитектурный допуск SM 6.1, guards и kernel/PTQ-совместимость, runtime/capability admission, Dense streaming, безопасность Issue #4, регрессионные тесты и документация) с экспортом воспроизводимого патча (`patches/rustingstrata/`).
 - Повторно переиспользуются upstream-механизмы (Dense Hadamard PR #359, `PTQ1_0` в `kernels.cu`, model loading, recurrent cache infrastructure), а несовместимые фичи (MoE, MTP, multi-GPU, CUDA Graph, host/growing/windowed KV) явно отклоняются без молчаливого отката на CPU/Vulkan.
 
-## Интеграция RustingStrata `v1.8.3` — RS09 (2026-12-13)
+## Интеграция RustingStrata `v1.8.3` — RS09 / RS09-C / RS09-D (2026-12-13)
 
 - На этапе **RS09** ([RS09.md](RS09.md)) серия патчей CUDA Pascal адаптирована к официальному релизу `RustingStudio/RustingStrata v1.8.3` (`6a41cfabe08c82b9ba312a4a8a28aeec0d45d13a`).
-- Поддерживаются два согласованных представления: форковая ветка `integration/pascal-v1.8.3` (merge `v1.8.3` с `main` `62451991`, с сохранением `docs/GENTOO.md` и `docs/pascal/`) и чистая upstream-ветка `contrib/pascal-v1.8.3` (6 логических коммитов прямо поверх `v1.8.3`).
-- Воспроизводимые патчи и upstream-предложение экспортированы в `/home/svininykh-av/DAIRN/patches/rustingstrata/v1.8.3/`.
+- Поддерживаются два согласованных представления: форковая ветка `integration/pascal-v1.8.3` (`c38557856b52d76f65e760ff860372e0024dbc21`, merge `v1.8.3` с прежним `main` `62451991` + документация форка) и чистая upstream-ветка `contrib/pascal-v1.8.3` (`e9b284fd159feedf591f2e521770169bfd72c403`, 6 логических коммитов прямо поверх `v1.8.3`).
+- На этапе **RS09-C** ([RS09-C.md](RS09-C.md)) на целевом стенде Lenovo (GTX 1050 Mobile, SM 6.1, 2 GiB VRAM) успешно пройдена **базовая аппаратная приёмка** кандидата `c3855785`: smoke-тесты Bonsai 2B `PTQ1_0`, Bonsai 2B `Q2_0`, потокового Bonsai 9B `Q2_0` (`12/32` resident), явный отказ SM 6.1 без opt-in (Test D) и 2-ходовой чат (`ctx=2048`), при подтверждённой термозащите (`max CPU/GPU = 60.0°C / 55°C`, `no_turbo=1`).
+- На этапе **RS09-D** проверенный кандидат `integration/pascal-v1.8.3` (`c3855785`) продвинут в форковую ветку `main` без `--force`; расширенная валидация (`L2`–`L5`, санитайзеры CUDA, full-logit/CPU численный паритет и валидация на SM 7.0+) остаётся открытой и отделена от базовой приёмки. Готов старт этапа **RS10-A** (подготовка минимального upstream PR из сохраняемой `contrib/pascal-v1.8.3`).
+- Воспроизводимые патчи и upstream-предложение сохраняются в `/home/svininykh-av/DAIRN/patches/rustingstrata/v1.8.3/`.
 
 ---
 
@@ -44,7 +46,9 @@
 | RS06 — Bonsai Practical Runtime | Практическое использование Bonsai 2B: контекст 512–4096, Chat, `interface` и API (`RS06-B.md`, `RS06-H.md`) | **IMPLEMENTED — PENDING VALIDATION** |
 | RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B (`RS07.md`) | **IMPLEMENTED — PENDING VALIDATION** |
 | RS07-G — Generalized Dense Geometry | Обобщение плотной геометрии Qwen35 на Pascal (GQA=6, DeltaNet 16/48, Hadamard 1024, 27B PTQ1_0) (`RS07-G.md`) | **COMPATIBLE (HOST) — PENDING LENOVO** |
-| **RS08-A — Upstream Sync & Minimal Patch** | **Синхронизация с upstream (`ca1ec6f6`), минимальный воспроизводимый патч `local/cuda-pascal`, аудит Issue #4, хост-проверка и план приёмки Lenovo ([RS08-A.md](RS08-A.md))** | **HOST VALIDATED — HARDWARE VALIDATION PENDING** |
+| **RS08-A — Upstream Sync & Minimal Patch** | **Синхронизация с upstream (`ca1ec6f6`), минимальный воспроизводимый патч `local/cuda-pascal`, аудит Issue #4, хост-проверка и план приёмки Lenovo ([RS08-A.md](RS08-A.md))** | **HISTORICAL / SUPERSEDED BY RS09** |
+| **RS09 — v1.8.3 Integration & Promotion** | **Адаптация к `v1.8.3` ([RS09.md](RS09.md)), базовая аппаратная приёмка RS09-C на Lenovo GTX 1050 Mobile ([RS09-C.md](RS09-C.md)) и продвижение `c3855785` в `main` (RS09-D)** | **BASIC HW ACCEPTED & PROMOTED — EXTENDED VALIDATION PENDING** |
+| RS10-A — Upstream Contribution Preparation | Подготовка и ревью минимальных upstream PR из сохранённой `contrib/pascal-v1.8.3` (`e9b284fd`); учёт SM 7.0+ и численного паритета | планируется (готов к старту) |
 | RS08 — Performance Optimization | RS04-D, оптимизация передачи весов, DP4A prefill, KV q8_0 (после приёмки RS08-A на Lenovo) | планируется |
 | RS09 — Dense Architecture Extension | Поддержка других Dense-моделей по отдельному ТЗ | планируется |
 
