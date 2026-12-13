@@ -919,6 +919,7 @@ pub struct GpuModel<'a> {
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
+    ptq_embedding: Option<(GpuTensor, Buf)>,
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -999,7 +1000,180 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
 }
 
+const STREAM_ALIGN: usize = arena::CHUNK_ALIGN;
+
+#[derive(Clone, Copy)]
+struct WeightLayout {
+    ty: GgmlType,
+    bytes: usize,
+    offset: usize,
+}
+
+impl WeightLayout {
+    fn place(&mut self, end: &mut usize) -> anyhow::Result<()> {
+        self.offset = end.checked_next_multiple_of(STREAM_ALIGN).context("stream offset overflow")?;
+        *end = self.offset.checked_add(self.bytes).context("stream extent overflow")?;
+        Ok(())
+    }
+
+    fn view(&self, buf: &Buf) -> anyhow::Result<Buf> {
+        ensure!(self.offset.checked_add(self.bytes).is_some_and(|end| end <= buf.len()),
+            "stream tensor view exceeds device buffer");
+        let addr = buf.addr().checked_add(u64::try_from(self.offset)?).context("device address overflow")?;
+        ensure!(addr % STREAM_ALIGN as u64 == 0, "misaligned stream tensor view");
+        Ok(Buf::new(addr, self.bytes, buf.clone()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PackedStreamSpec {
+    il: usize,
+    name: &'static str,
+    source: WeightLayout,
+    compute: WeightLayout,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+}
+
+fn weight_layout(t: crate::weights::Tensor<'_>, allow_ptq: bool) -> anyhow::Result<(WeightLayout, WeightLayout)> {
+    let compute_ty = match t.ty {
+        GgmlType::PTQ1_0 if allow_ptq => GgmlType::Q2_0,
+        GgmlType::F32 | GgmlType::Q2_0 => t.ty,
+        _ => bail!("unsupported Pascal weight type {}", t.ty.name()),
+    };
+    let layout = |ty: GgmlType| -> anyhow::Result<WeightLayout> {
+        ensure!(t.cols > 0 && t.rows > 0 && t.cols.is_multiple_of(ty.block_elems()),
+            "invalid {} tensor shape {} x {}", ty.name(), t.cols, t.rows);
+        let bytes = (t.cols / ty.block_elems()).checked_mul(ty.block_bytes())
+            .and_then(|row| row.checked_mul(t.rows)).context("Pascal tensor byte count overflow")?;
+        Ok(WeightLayout { ty, bytes, offset: 0 })
+    };
+    let source = layout(t.ty)?;
+    ensure!(source.bytes == t.data.len(), "Pascal source tensor byte count mismatch");
+    Ok((source, layout(compute_ty)?))
+}
+
+fn stream_layer_tensors(c: &crate::config::ModelConfig, il: usize) -> Vec<&'static str> {
+    let mut names = vec!["attn_norm.weight", "post_attention_norm.weight"];
+    if c.layers[il] == LayerKind::Delta {
+        names.extend([
+            "attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight",
+            "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight", "ssm_norm.weight", "ssm_out.weight",
+        ]);
+    } else {
+        names.extend([
+            "attn_q.weight", "attn_k.weight", "attn_v.weight",
+            "attn_q_norm.weight", "attn_k_norm.weight", "attn_output.weight",
+        ]);
+    }
+    names.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+    names
+}
+
+fn stream_layer_layout(m: &Model<'_>, il: usize, allow_ptq: bool) -> anyhow::Result<(Vec<PackedStreamSpec>, usize, usize)> {
+    let (mut source_end, mut compute_end) = (0, 0);
+    let mut specs = Vec::new();
+    for name in stream_layer_tensors(&m.cfg, il) {
+        let t = m.w.layer(il, name)?;
+        let (mut source, mut compute) = weight_layout(t, allow_ptq)?;
+        source.place(&mut source_end)?;
+        compute.place(&mut compute_end)?;
+        specs.push(PackedStreamSpec { il, name, source, compute, rows: t.rows, cols: t.cols, scale: t.scale });
+    }
+    Ok((specs, source_end, compute_end))
+}
+
+#[derive(Clone)]
+struct PascalPtqUpload {
+    unpacker: std::sync::Arc<crate::cuda::PascalPtqUnpacker>,
+    compressed: Buf,
+}
+
+impl PascalPtqUpload {
+    fn upload(&self, gpu: &dyn Backend, bytes: &[u8], dst: &Buf, before_unpack: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        ensure!(bytes.len() <= self.compressed.len() && bytes.len().is_multiple_of(28),
+            "invalid compressed Pascal PTQ weight extent");
+        ensure!(!gpu.beside_active(), "Pascal PTQ upload requires the main CUDA stream");
+        gpu.htod(bytes, &self.compressed, 0)?;
+        before_unpack()?;
+        self.unpacker.unpack(&self.compressed, dst, bytes.len() / 28)?;
+        Ok(())
+    }
+}
+
+fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str, usize)> {
+    let nv = c.ssm_dt_rank;
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    let kv = c.n_head_kv * c.head_dim;
+    let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
+    let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
+    let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
+    let att_dim = (c.n_head * c.head_dim).max(df_q);
+    let mut sizes = vec![
+        ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
+        ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
+        ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
+        ("ge", ff), ("ue", ff), ("ye", ke * c.n_embd), ("shg", c.n_ff_shexp), ("shu", c.n_ff_shexp),
+        ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
+        ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
+        ("oq", c.ssm_d_inner * 9 / 32),
+    ];
+    if c.hadamard.is_some() {
+        let w = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter()
+            .find(|&w| w != 0 && w != c.n_embd).unwrap_or(c.n_embd).max(c.n_embd);
+        sizes.push(("hr", w));
+    }
+    sizes
+}
+
+mod pascal;
+
 impl<'a> GpuModel<'a> {
+    /// Load a compatible single-device Pascal dense model through the explicit CUDA backend.
+    pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize) -> anyhow::Result<Self> {
+        Self::load_pascal_with_ptq_unpack(m, device, ctx, chunk, vram_margin, None, None, false)
+    }
+
+    /// Load a Pascal dense model with explicit PTQ1_0 unpack selection.
+    pub fn load_pascal_with_ptq_unpack(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize, resident_layers: Option<usize>, host_cap: Option<u64>, allow_ptq: bool) -> anyhow::Result<Self> {
+        let _ = host_cap;
+        let validate = std::env::var("STRATA_PASCAL_VALIDATE_GEOMETRY").as_deref() == Ok("1");
+        pascal::check_model_profile(m, ctx, chunk, validate, allow_ptq)
+            .map_err(|err| anyhow::anyhow!("Unsupported Pascal model configuration: {err:#}"))?;
+        let resident = resident_layers.unwrap_or(m.cfg.n_layer);
+        pascal::check_streaming(m, resident)?;
+        ensure!(resident == m.cfg.n_layer, "dense layer streaming is not active in this revision");
+        let budget = pascal::budget(m, ctx, chunk, resident, vram_margin, allow_ptq)?;
+        let gpu = Box::new(crate::cuda::Gpu::new_pascal_profile(device, validate, m.cfg.hadamard.as_ref().unwrap().block)?);
+        gpu.check_pascal_attention_segment(m.cfg.n_head, m.cfg.n_head_kv, m.cfg.head_dim)?;
+        let (free0, total0) = gpu.mem_info()?;
+        if validate { crate::say!("Pascal geometry validation mode active"); }
+        budget.log(free0, total0);
+        pascal::check_vram_budget(free0, total0, budget.required()?, ctx, "pre-load")?;
+        let ptq = if budget.compressed_staging > 0 {
+            crate::say!("Pascal PTQ1_0 GPU unpack active (Q2_0 compute)");
+            let unpacker = gpu.pascal_ptq_unpacker()?;
+            let (free, total) = gpu.mem_info()?;
+            pascal::check_vram_budget(free, total, budget.required()?, ctx, "PTQ module loaded")?;
+            Some(PascalPtqUpload {
+                unpacker: std::sync::Arc::new(unpacker),
+                compressed: gpu.alloc(budget.compressed_staging)?,
+            })
+        } else { None };
+        let mut model = Self::load_part_with_ptq(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, 1, None, ptq.as_ref())?;
+        if ptq.is_some() {
+            model.gpu.sync()?;
+            drop(ptq);
+            model.gpu.sync_freed()?;
+        }
+        pascal::check_decode_buffers(&model)?;
+        let (free, total) = model.gpu.mem_info()?;
+        pascal::check_vram_budget(free, total, budget.runtime_reserve()?, ctx, "loaded")?;
+        model.short = 1;
+        Ok(model)
+    }
+
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
         Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None)
@@ -1081,6 +1255,10 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_with_ptq(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, None)
+    }
+
+    fn load_part_with_ptq(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, ptq: Option<&PascalPtqUpload>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1093,14 +1271,24 @@ impl<'a> GpuModel<'a> {
         let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
         if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
-            && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
+            && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty)
+                && !(ptq.is_some() && ty == GgmlType::PTQ1_0))) {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
-        let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
+        let upload = |tensor: crate::weights::Tensor<'_>| -> anyhow::Result<GpuTensor> {
+            if let Some(ptq) = ptq.filter(|_| tensor.ty == GgmlType::PTQ1_0) {
+                let (_, compute) = weight_layout(tensor, true)?;
+                let dst = gpu.alloc(compute.bytes)?;
+                ptq.upload(&*gpu, tensor.data, &dst, || Ok(()))?;
+                return Ok(GpuTensor::new(compute.ty, tensor.rows, tensor.cols, dst).with_scale(tensor.scale));
+            }
+            arena.upload(&*gpu, &tensor)
+        };
+        let up = |name: &str| -> anyhow::Result<GpuTensor> { upload(m.w.get(name)?).with_context(|| format!("upload {name}")) };
         let auto_min = auto.map_or(0, |(min, _)| min);
         let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
         let auto_given = auto.is_some();
@@ -1126,7 +1314,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
+            let gt = upload(m.w.layer(il, s)?).with_context(|| format!("upload blk.{il}.{s}"))?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1270,7 +1458,23 @@ impl<'a> GpuModel<'a> {
         let ple_ring = if c.n_embd_ple > 0 {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
-        let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
+        let output = if !last {
+            None
+        } else if gpu.experimental_pascal() {
+            let head = if m.w.g.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
+            Some(up(head)?)
+        } else {
+            Some(up("output.weight").or_else(|_| up("token_embd.weight"))?)
+        };
+        let ptq_embedding = if ptq.is_some() && m.w.get("token_embd.weight")?.ty == GgmlType::PTQ1_0 {
+            let weight = if m.w.g.tensors.contains_key("output.weight") {
+                up("token_embd.weight")?
+            } else {
+                output.clone().context("missing tied Pascal output head")?
+            };
+            let row = gpu.zeros::<f32>(c.n_embd)?;
+            Some((weight, row))
+        } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
                 dflash_check(m, &dc)?;
@@ -1890,7 +2094,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_valid: false, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), ptq_embedding })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1965,6 +2169,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn verify_gemm(&self, nt: usize) -> bool {
+        if self.gpu.experimental_pascal() { return false; }
         // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
         if self.serial_decode_only() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -2807,10 +3012,34 @@ impl<'a> GpuModel<'a> {
         nx.pass(nt)
     }
 
+    /// PTQ embeddings are stored as Q2_0 on the device. Only decoded activation rows
+    /// return to the host, where they use the same inverse Hadamard as the direct route.
+    fn read_ptq_embeddings(&self, tokens: &[u32], weight: &GpuTensor, row: &Buf) -> anyhow::Result<Vec<f32>> {
+        let had = self.m.cfg.hadamard.as_ref().context("missing Pascal embedding rotation")?;
+        let mut result = Vec::with_capacity(tokens.len().checked_mul(weight.cols).context("embedding size overflow")?);
+        let row_bytes = weight.ty.row_bytes(weight.cols as u64);
+        for &token in tokens {
+            let index = (token as usize).min(weight.rows - 1);
+            let offset = index.checked_mul(row_bytes).context("embedding row offset overflow")?;
+            let mut view = weight.clone();
+            view.ptr = view.ptr.checked_add(u64::try_from(offset)?).context("embedding row address overflow")?;
+            view.rows = 1;
+            self.gpu.dequant(&view, 1, row.addr())?;
+            let mut values = self.gpu.get::<f32>(row, 0, weight.cols)?;
+            had.unrotate(&mut values);
+            result.extend(values);
+        }
+        Ok(result)
+    }
+
     /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
     fn put_embed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let hc = self.m.cfg.hc_n.max(1);
-        let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect();
+        let emb = if let Some((weight, row)) = &self.ptq_embedding {
+            self.read_ptq_embeddings(tokens, weight, row)?
+        } else {
+            tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect()
+        };
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
