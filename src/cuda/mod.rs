@@ -14,6 +14,12 @@ use std::sync::Arc;
 mod host_share;
 mod nvrtc;
 mod pascal_prefill;
+#[cfg(test)]
+mod pascal_attention_test;
+#[cfg(test)]
+mod pascal_kernel_test;
+#[cfg(test)]
+mod pascal_test_ref;
 
 pub(crate) struct PascalPtqUnpacker {
     stream: Arc<CudaStream>,
@@ -3069,6 +3075,142 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware and a fresh XDG_CACHE_HOME"]
+    fn rs03_a_loads_pascal_module() -> anyhow::Result<()> {
+        let device = 0;
+        anyhow::ensure!(std::env::var_os("XDG_CACHE_HOME").is_some_and(|path| !path.is_empty()),
+            "set XDG_CACHE_HOME to a fresh directory");
+        let cache = crate::expert_cache::cache_dir();
+        anyhow::ensure!(!cache.exists(), "use a fresh cache directory: {}", cache.display());
+        anyhow::ensure!(!super::probe_pascal_module(device)?, "first module load must compile the cubin");
+        anyhow::ensure!(super::probe_pascal_module(device)?, "second module load must reuse the cached cubin");
+        let model_error = super::Gpu::new(device).err().context("ordinary Pascal backend must be rejected")?;
+        let message = format!("{model_error:#}");
+        anyhow::ensure!(message.contains("sm_61") && message.contains("requires sm_70"),
+            "expected the sm_61 execution gate, got {model_error:#}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware"]
+    fn rs03_b_executes_pascal_add() -> anyhow::Result<()> {
+        use cudarc::driver::PushKernelArg;
+
+        const N: usize = 259;
+        const PADDED: usize = 512;
+        let (ctx, fns, _) = super::load_pascal_module(0)?;
+        let add = fns.get("add").context("missing CUDA add")?;
+        let stream = ctx.new_stream().context("create CUDA stream")?;
+
+        let x: Vec<f32> = (0..PADDED).map(|i| i as f32 * 0.5 - 64.0).collect();
+        let y: Vec<f32> = (0..PADDED).map(|i| -0.25 * ((i % 11 + 1) as f32)).collect();
+        let mut device_x = stream.clone_htod(x.as_slice()).context("allocate CUDA x and copy host to device")?;
+        let device_y = stream.clone_htod(y.as_slice()).context("allocate CUDA y and copy host to device")?;
+
+        let n = N as i32;
+        let mut launch = stream.launch_builder(add);
+        launch.arg(&mut device_x).arg(&device_y).arg(&n);
+        unsafe { launch.launch(super::Gpu::grid(N)) }.context("launch CUDA add")?;
+        stream.synchronize().context("synchronize CUDA add")?;
+        let actual = stream.clone_dtoh(&device_x).context("copy CUDA add result to host")?;
+
+        for (i, &value) in actual.iter().enumerate() {
+            let expected = if i < N { x[i] + y[i] } else { x[i] };
+            anyhow::ensure!(value == expected, "CUDA add at index {i}: got {value}, expected {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
+    fn rs03_c_executes_pascal_dp4a_gemv() -> anyhow::Result<()> {
+        use super::{GgmlType, Gpu, pascal_test_ref::*};
+        use crate::weights::Tensor;
+        use cudarc::driver::PushKernelArg;
+
+        const ROWS: usize = 42;
+        let (ctx, fns, cache_hit) = super::load_pascal_module(0)?;
+        anyhow::ensure!(cache_hit, "RS03-C requires a cache hit on the RS03-A cubin");
+        let stream = ctx.new_stream().context("create GEMV CUDA stream")?;
+
+        for (ty, cols) in [
+            (GgmlType::Q2_0, 2560), (GgmlType::Q2_0, 640), (GgmlType::Q2_0, 320),
+            (GgmlType::PTQ1_0, 2560), (GgmlType::PTQ1_0, 640),
+        ] {
+            let (ncols, name) = Gpu::gemv_cols("gemv", ty, cols)?;
+            let gemv = fns.get(&name).with_context(|| format!("missing CUDA kernel {name}"))?;
+            let (launch_cfg, rpw) = Gpu::gemv_cfg(ty, ROWS, cols, 1);
+            let data = random_tensor(ty, ROWS, cols, cols as u32 + ty as u32);
+            let tensor = Tensor { ty, cols, rows: ROWS, data: &data, scale: 1.0 };
+            let x = xs(cols + 5)[5..].to_vec();
+            let mut want = vec![0.0f32; ROWS];
+            tensor.matvec(&as_seen(ty, &x), &mut want);
+
+            let w = stream.clone_htod(data.as_slice()).context("upload GEMV weights")?;
+            let dx = stream.clone_htod(x.as_slice()).context("upload GEMV input")?;
+            let unwritten = [f32::NAN; ROWS];
+            let mut dy = stream.clone_htod(&unwritten[..]).context("allocate GEMV output")?;
+            let rows = ROWS as i32;
+            let (xq, w2, y2, rows2, scale) = (0u64, 0i64, 0i64, 0i32, tensor.scale);
+            let mut launch = stream.launch_builder(gemv);
+            launch.arg(&w).arg(&dx).arg(&mut dy).arg(&rows).arg(&ncols).arg(&rpw)
+                .arg(&xq).arg(&w2).arg(&y2).arg(&rows2).arg(&scale).arg(&scale);
+            unsafe { launch.launch(launch_cfg) }.with_context(|| format!("launch {name} cols {cols}"))?;
+            stream.synchronize().with_context(|| format!("synchronize {name} cols {cols}"))?;
+            let got = stream.clone_dtoh(&dy).context("read GEMV result")?;
+            anyhow::ensure!(got.iter().all(|v| v.is_finite()), "{name} cols {cols}: non-finite CUDA result");
+            let err = rel_l2(&got, &want);
+            anyhow::ensure!(err <= GEMV_REL_L2_TOLERANCE, "{name} cols {cols}: relative L2 error {err:.3e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
+    fn rs03_d_executes_pascal_fma_gemm() -> anyhow::Result<()> {
+        use super::{GEMM_BM, GgmlType, cfg, kname, pascal_test_ref::{GEMM_REL_L2_TOLERANCE, f16r, prefill_f16_reference, random_tensor, rel_l2, xs}};
+        use crate::weights::Tensor;
+        use cudarc::driver::PushKernelArg;
+
+        let (ctx, fns, cache_hit) = super::load_pascal_module(0)?;
+        anyhow::ensure!(cache_hit, "RS03-D requires a cache hit on the RS03-A cubin");
+        let stream = ctx.new_stream().context("create GEMM CUDA stream")?;
+
+        for (ty, tail) in [(GgmlType::Q2_0, 320), (GgmlType::PTQ1_0, 640)] {
+            for (m, rows, cols) in [(32usize, 64usize, 256usize), (35, 67, tail), (129, 3521, 128)] {
+                let base = (rows.div_ceil(64) as u32, m.div_ceil(GEMM_BM) as u32);
+                let small = base.0 * base.1 < 112 || m <= 32;
+                let grid = if small { (base.0, m.div_ceil(32) as u32) } else { base };
+                let name = kname(if small { "gemms" } else { "gemm" }, ty);
+                let gemm = fns.get(&name).with_context(|| format!("missing CUDA kernel {name}"))?;
+                let case = format!("{name} M={m} N={rows} K={cols}");
+                let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32);
+                let tensor = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+                let x = xs(m * cols);
+                let want = prefill_f16_reference(&tensor, &x, f16r);
+
+                let w = stream.clone_htod(data.as_slice()).context("upload GEMM weights")?;
+                let dx = stream.clone_htod(x.as_slice()).context("upload GEMM input")?;
+                let unwritten = vec![f32::NAN; m * rows];
+                let mut dy = stream.clone_htod(unwritten.as_slice()).context("allocate GEMM output")?;
+                let (tiles, nd, x_stride, xrow) = (0u64, m as i32, cols as i32, 0u64);
+                let (y_stride, n64, act, scale) = (rows as i32, (cols / 64) as i32, 0i32, tensor.scale);
+                let mut launch = stream.launch_builder(gemm);
+                launch.arg(&tiles).arg(&w).arg(&nd).arg(&dx).arg(&x_stride).arg(&xrow)
+                    .arg(&mut dy).arg(&y_stride).arg(&y_stride).arg(&n64).arg(&act).arg(&scale);
+                unsafe { launch.launch(cfg(grid, 2 * GEMM_BM as u32, 0)) }.with_context(|| format!("launch {case}"))?;
+                stream.synchronize().with_context(|| format!("synchronize {case}"))?;
+                let got = stream.clone_dtoh(&dy).context("read GEMM result")?;
+                anyhow::ensure!(got.iter().all(|v| v.is_finite()), "{case}: non-finite CUDA result");
+                let err = rel_l2(&got, &want);
+                anyhow::ensure!(err <= GEMM_REL_L2_TOLERANCE, "{case}: relative L2 error {err:.3e}");
+            }
+        }
+        Ok(())
+    }
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).
     #[cfg(target_os = "linux")]

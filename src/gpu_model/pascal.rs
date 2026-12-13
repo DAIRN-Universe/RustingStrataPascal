@@ -338,10 +338,12 @@ fn check_dense_inventory(m: &Model<'_>, allow_ptq: bool) -> anyhow::Result<usize
 mod tests {
     use super::{check_model, GgmlType, GpuModel, Mixer, Model};
     use crate::backend::{Backend, Buf, GpuTensor};
+    use crate::model::{LayerState, State};
     use anyhow::{Context, ensure};
     use half::f16;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     #[allow(dead_code)]
     fn compare(label: &str, got: &[f32], reference: &[f32], rel_limit: f64, abs_limit: f64) -> anyhow::Result<()> {
@@ -583,12 +585,13 @@ mod tests {
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
         f.write_all(&buf)?;
         if opts.populate {
-            for (i, ((_, _, ty), &size)) in tensors.iter().zip(&sizes).enumerate() {
+            for (i, ((name, _, ty), &size)) in tensors.iter().zip(&sizes).enumerate() {
                 let mut data = vec![0; size.next_multiple_of(32)];
                 match ty {
                     0 => {
+                        let v = if name.ends_with(".ssm_a") { -1.0f32 } else { 1.0f32 };
                         for x in data[..size].chunks_exact_mut(4) {
-                            x.copy_from_slice(&1f32.to_le_bytes());
+                            x.copy_from_slice(&v.to_le_bytes());
                         }
                     }
                     42 | 143 => {
@@ -1114,6 +1117,552 @@ mod tests {
         assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ReloadRequired);
         assert!(gpu.reset().unwrap_err().to_string().contains("reload the model"));
         assert!(gpu.step(next).unwrap_err().to_string().contains("reload the model"));
+        Ok(())
+    }
+
+    #[test]
+    fn issue4_context_truncation_cache_begin_and_cpu_logits() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("issue4_trunc_host_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("trunc_qwen35.gguf");
+        let opts = SyntheticOpts {
+            layers: 4, vocab: 64, embed: 1024, ff: 2048,
+            heads: Some((8, 2)), head_dim: 128, ssm_value_heads: 16, hadamard_block: 512,
+            populate: true, ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        let mut gm = GpuModel::load(&model, StubBackend::new(), 64, 16, 0, 0)?;
+
+        let sys = [1u32, 2, 3, 4];
+        let turn1 = [1, 2, 3, 4, 10, 11, 12];
+        // First turn automatically stashes `sys` (4 tokens) and saves state at `keep = 6`.
+        let (_, reused1) = gm.prefill_cached(&turn1, sys.len(), turn1.len() - 1)?;
+        assert_eq!(reused1, 0);
+
+        // Case A: Truncation dropping post-sys turns before `keep_reply` overwrites `sys` must unstash `sys`.
+        let truncated_keep_sys = [1, 2, 3, 4, 20, 21, 22];
+        let (_, reused_trunc_a) = gm.prefill_cached(&truncated_keep_sys, sys.len(), truncated_keep_sys.len() - 1)?;
+        assert_eq!(reused_trunc_a, sys.len(), "truncation preserving sys must unstash sys prefix");
+        assert_eq!(gm.pos, truncated_keep_sys.len());
+        assert_eq!(gm.reply_base, truncated_keep_sys);
+
+        // Now complete turn1 + reply + keep_reply (`keep_reply` promotes turn1[..6] into `sys`), then turn2.
+        let (_, _) = gm.prefill_cached(&turn1, sys.len(), turn1.len() - 1)?;
+        gm.step(13)?;
+        gm.keep_reply(&[13], 0, 0)?;
+        let turn2 = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15];
+        let (_, reused2) = gm.prefill_cached(&turn2, sys.len(), turn2.len() - 1)?;
+        assert_eq!(reused2, 8);
+
+        // Case B: Dropping middle turns below the promoted history stash misses `sys`, calls reset(), and re-stashes the new prefix.
+        let (_, reused_trunc_b) = gm.prefill_cached(&truncated_keep_sys, sys.len(), truncated_keep_sys.len() - 1)?;
+        assert_eq!(reused_trunc_b, 0, "truncation breaking promoted history stash must reset() cleanly");
+        assert_eq!(gm.sys.as_ref().map(|s| s.3.as_slice()), Some(sys.as_slice()));
+        assert_eq!(gm.saved_ids, truncated_keep_sys[..truncated_keep_sys.len() - 1]);
+        assert_eq!(gm.pos, truncated_keep_sys.len());
+
+        // Case C: Prefix-cache miss on remaining tokens triggers full reset (reused == 0) and replaces stash/saved_ids.
+        let miss_tokens = [9, 2, 3, 4, 20, 21, 22];
+        let (_, reused_miss) = gm.prefill_cached(&miss_tokens, sys.len(), miss_tokens.len() - 1)?;
+        assert_eq!(reused_miss, 0, "prefix-cache miss must trigger reset() and zero reuse");
+        assert_eq!(gm.sys.as_ref().map(|s| s.3.as_slice()), Some(&miss_tokens[..sys.len()]));
+        assert_eq!(gm.saved_ids, miss_tokens[..miss_tokens.len() - 1]);
+        assert_eq!(gm.pos, miss_tokens.len());
+
+        // CPU full-logit verification comparing reconstructed post-truncation State vs fresh State.
+        let mut trunk = State::new(&model.cfg);
+        for &tok in &sys { model.step(&mut trunk, tok); }
+        let mut trunc_logits = Vec::new();
+        for &tok in &[20u32, 21, 22] { trunc_logits = model.step(&mut trunk, tok); }
+
+        let mut fresh = State::new(&model.cfg);
+        for &tok in &truncated_keep_sys[..truncated_keep_sys.len() - 1] { model.step(&mut fresh, tok); }
+        let fresh_logits = model.step(&mut fresh, *truncated_keep_sys.last().unwrap());
+        compare("CPU truncated-stash vs fresh prefill logits", &trunc_logits, &fresh_logits, 0.0, 0.0)?;
+        for dec in [23u32, 24, 25, 26] {
+            compare(&format!("CPU forced decode {dec}"), &model.step(&mut trunk, dec), &model.step(&mut fresh, dec), 0.0, 0.0)?;
+        }
+
+        drop(gm);
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a verified GGUF model (RS05_B_GGUF) and SM 6.1 hardware"]
+    fn issue4_context_truncation_and_prefix_miss_hardware() -> anyhow::Result<()> {
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let sys = [1u32, 2, 3, 4];
+        let turn1: Vec<u32> = [sys.as_slice(), &[10, 11, 12, 13]].concat();
+        let turn2: Vec<u32> = [turn1.as_slice(), &[14, 15, 16, 17]].concat();
+        let truncated_keep_sys: Vec<u32> = [sys.as_slice(), &[30, 31, 32, 33]].concat();
+        let miss_tokens: Vec<u32> = [9u32, 2, 3, 4, 30, 31, 32, 33].to_vec();
+        let decode_ids = [100u32, 101, 102, 103];
+
+        for resident in [model.cfg.n_layer, model.cfg.n_layer / 2] {
+            let mut gm = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+            let (_, r1) = gm.prefill_cached(&turn1, sys.len(), turn1.len() - 1)?;
+            assert_eq!(r1, 0);
+            let _ = gm.step(14)?;
+
+            // Case 1: Truncation preserving sys stash (recurrent state unstashed to sys, suffix reconstructed).
+            let (trunc_pf, reused_trunc) = gm.prefill_cached(&truncated_keep_sys, sys.len(), truncated_keep_sys.len() - 1)?;
+            assert_eq!(reused_trunc, sys.len(), "truncation keeping sys must reuse sys stash");
+            let mut trunc_dec = Vec::new();
+            for &id in &decode_ids { trunc_dec.push(gm.step(id)?); }
+            eprintln!("Issue4-12.1 res={resident} truncation: reused={reused_trunc} (unstashed sys, suffix reconstructed)");
+
+            // Case 2: Multi-turn keep_reply + turn2 + middle-turn truncation / prefix-cache miss (full reset and reconstruction from pos 0).
+            let (_, _) = gm.prefill_cached(&turn1, sys.len(), turn1.len() - 1)?;
+            gm.step(14)?;
+            gm.keep_reply(&[14], 0, 0)?;
+            let (_, r2) = gm.prefill_cached(&turn2, sys.len(), turn2.len() - 1)?;
+            assert_eq!(r2, turn1.len());
+            let _ = gm.step(40)?;
+            let (miss_pf, reused_miss) = gm.prefill_cached(&miss_tokens, sys.len(), miss_tokens.len() - 1)?;
+            assert_eq!(reused_miss, 0, "prefix miss must perform full reset()");
+            let mut miss_dec = Vec::new();
+            for &id in &decode_ids { miss_dec.push(gm.step(id)?); }
+            eprintln!("Issue4-12.1 res={resident} prefix miss: reused={reused_miss} (full reset, reconstructed from 0)");
+
+            drop(gm);
+            let mut fresh = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+            compare(&format!("res={resident} trunc prefill full logits"), &trunc_pf, &fresh.prefill(&truncated_keep_sys)?, 1e-6, 1e-5)?;
+            for (i, &id) in decode_ids.iter().enumerate() {
+                compare(&format!("res={resident} trunc decode step {i} full logits"), &trunc_dec[i], &fresh.step(id)?, 1e-6, 1e-5)?;
+            }
+            fresh.reset()?;
+            compare(&format!("res={resident} miss prefill full logits"), &miss_pf, &fresh.prefill(&miss_tokens)?, 1e-6, 1e-5)?;
+            for (i, &id) in decode_ids.iter().enumerate() {
+                compare(&format!("res={resident} miss decode step {i} full logits"), &miss_dec[i], &fresh.step(id)?, 1e-6, 1e-5)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn q2_dot(row: &[u8], x: &[f32], round_weight: fn(f32) -> f32) -> f32 {
+        row.chunks_exact(18).zip(x.chunks_exact(64)).map(|(block, x)| {
+            let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+            x.iter().enumerate().map(|(i, &a)| {
+                let code = (block[2 + i / 4] >> (2 * (i % 4))) & 3;
+                f64::from(a) * f64::from(round_weight((f32::from(code) - 1.0) * d))
+            }).sum::<f64>()
+        }).sum::<f64>() as f32
+    }
+
+    #[allow(dead_code)]
+    fn check_q2(model: &Model<'_>, g: &dyn Backend) -> anyhow::Result<()> {
+        let had = model.cfg.hadamard.as_ref().unwrap();
+        for name in ["blk.0.attn_qkv.weight", "blk.0.ffn_down.weight"] {
+            let tensor = model.w.get(name)?;
+            let w = g.upload(&tensor)?;
+            let n = tensor.cols;
+            let input: Vec<f32> = (0..2 * n).map(|i| ((i * 17 % 251) as f32 - 125.0) / 125.0).collect();
+            let mut rotated = input.clone();
+            for row in rotated.chunks_exact_mut(n) { had.rotate(row); }
+            let x = g.zeros::<f32>(2 * n)?;
+            g.put(&input, &x, 0)?;
+            let sign = g.zeros::<f32>(n)?;
+            g.put(had.signs(n), &sign, 0)?;
+            g.hadamard(x.addr(), 0, sign.addr(), 0, x.addr(), n, 512, 2)?;
+            let device_rotated = g.get::<f32>(&x, 0, 2 * n)?;
+            compare(name, &device_rotated, &rotated, 1e-6, 1e-5)?;
+            let expected = |x: &[f32], round_weight: fn(f32) -> f32| -> Vec<f32> {
+                x.chunks_exact(n).flat_map(|row|
+                    tensor.data.chunks_exact(tensor.row_bytes()).map(move |w| q2_dot(w, row, round_weight)))
+                    .collect()
+            };
+            let out = g.zeros::<f32>(2 * w.rows + 1)?;
+            let sentinel = vec![f32::NAN; 2 * w.rows + 1];
+            let xq = g.zeros::<u8>(n * 9 / 8)?;
+            let quantized: Vec<f32> = device_rotated[..n].chunks_exact(32).flat_map(|block| {
+                let max = block.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                let inv = if max == 0.0 { 0.0 } else { 127.0 / max };
+                block.iter().map(move |v| (v * inv).round_ties_even() * (max / 127.0))
+            }).collect();
+            let gemv = expected(&quantized, |v| v);
+            g.put(&sentinel, &out, 0)?;
+            g.quant_xq(x.addr(), n, n, 1, xq.addr())?;
+            g.gemvq(&w, x.addr(), n, xq.addr(), out.addr(), w.rows, 1)?;
+            let got = g.get::<f32>(&out, 0, sentinel.len())?;
+            compare(&format!("{name} DP4A GEMV"), &got[..w.rows], &gemv, 1e-4, 1e-4)?;
+            ensure!(got[w.rows..].iter().all(|v| v.to_bits() == f32::NAN.to_bits()), "{name}: GEMV output overrun");
+
+            let half = |v| f16::from_f32(v).to_f32();
+            let rounded: Vec<f32> = device_rotated.into_iter().map(half).collect();
+            let fma = expected(&rounded, half);
+            g.put(&sentinel, &out, 0)?;
+            g.gemm_dense(&w, 2, x.addr(), n, out.addr(), w.rows, 0)?;
+            let got = g.get::<f32>(&out, 0, sentinel.len())?;
+            compare(&format!("{name} FP32 FMA GEMM"), &got[..2 * w.rows], &fma, 1e-4, 1e-4)?;
+            ensure!(got[2 * w.rows].to_bits() == f32::NAN.to_bits(), "{name}: GEMM output overrun");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn check_recurrent(gpu: &GpuModel<'_>, state: &State, saved: bool) -> anyhow::Result<()> {
+        ensure!(gpu.layers.len() == state.layers.len(), "CPU and CUDA layer counts differ");
+        let mut copies = gpu.saved.iter();
+        let phase = if saved { "prefill" } else { "decode" };
+        for (il, (layer, reference)) in gpu.layers.iter().zip(&state.layers).enumerate() {
+            match (&layer.mixer, reference) {
+                (Mixer::Delta { conv, s, .. }, LayerState::Recurrent { conv: rc, s: rs }) => {
+                    let (conv, state) = if saved {
+                        let (conv, state) = copies.next().context("missing saved recurrent layer")?;
+                        (conv, state)
+                    } else { (&conv[0], &s[0]) };
+                    compare(&format!("{phase} layer {il} conv FIFO"), &gpu.gpu.get::<f32>(conv, 0, rc.len())?, rc, 0.08, 0.8)?;
+                    compare(&format!("{phase} layer {il} DeltaNet state"), &gpu.gpu.get::<f32>(state, 0, rs.len())?, rs, 0.10, 0.3)?;
+                }
+                (Mixer::Attn { .. }, LayerState::Attn { .. }) => {}
+                _ => anyhow::bail!("CPU and CUDA disagree on layer {il}"),
+            }
+        }
+        ensure!(!saved || copies.next().is_none(), "unexpected extra saved recurrent layers");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF, SM 6.1, and the Lenovo CUDA environment"]
+    fn rs05_b_bonsai_cuda() -> anyhow::Result<()> {
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let output = std::env::var("RS05_B_LOGITS").context("set RS05_B_LOGITS to a new output file")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 4097, 32).is_err());
+        assert!(check_model(&model, 256, 33).is_err());
+        assert!(check_model(&model, 256, 17).is_err());
+        let mut gpu = GpuModel::load_pascal(&model, 0, 256, 32, 256 << 20)?;
+        let memory = |gpu: &GpuModel<'_>, phase| -> anyhow::Result<()> {
+            gpu.gpu.sync()?;
+            let (free, total) = gpu.gpu.mem_info()?;
+            eprintln!("{phase}: device used {} B, free {free} B, total {total} B", total - free);
+            Ok(())
+        };
+        memory(&gpu, "loaded")?;
+        let prompt: Vec<u32> = (33..=97).collect();
+        let decode = [100, 101, 102, 103];
+        let start = Instant::now();
+        let prefill = gpu.prefill(&prompt)?;
+        eprintln!("prefill 65 tokens: {:.3} ms", start.elapsed().as_secs_f64() * 1e3);
+        memory(&gpu, "prefill")?;
+        gpu.save_state()?;
+
+        let mut logits = vec![prefill];
+        for token in decode { logits.push(gpu.step(token)?); }
+
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
+        for row in &logits {
+            for &value in row { file.write_all(&value.to_le_bytes())?; }
+        }
+        file.flush()?;
+
+        let mut state = State::new(&model.cfg);
+        for &token in &prompt[..prompt.len() - 1] { model.step(&mut state, token); }
+        let reference = model.step(&mut state, prompt[prompt.len() - 1]);
+        compare("prefill logits vs CPU", &logits[0], &reference, 0.05, 1.0)?;
+        check_recurrent(&gpu, &state, true)?;
+        for (i, token) in decode.into_iter().enumerate() {
+            let reference = model.step(&mut state, token);
+            compare(&format!("decode row {i} vs CPU"), &logits[i + 1], &reference, 0.05, 1.0)?;
+        }
+        check_recurrent(&gpu, &state, false)?;
+        gpu.restore_state()?;
+        compare("restore and replay first decode", &gpu.step(decode[0])?, &logits[1], 1e-6, 1e-5)?;
+
+        gpu.reset()?;
+        gpu.prefill(&prompt[..17])?;
+        let split = gpu.prefill(&prompt[17..])?;
+        compare("alternate prefill boundaries", &split, &logits[0], 1e-4, 0.002)?;
+        compare("alternate boundaries then decode", &gpu.step(decode[0])?, &logits[1], 0.005, 0.1)?;
+        check_q2(&model, &*gpu.gpu)?;
+        Ok(())
+    }
+
+    const MIXED_PTQ: &[&str] = &["token_embd.weight", "output.weight", "blk.0.ffn_gate.weight", "blk.1.attn_q.weight"];
+
+    fn ptq_fixture<'a>(separate_head: bool, ptq_tensors: &'a [&'a str]) -> SyntheticOpts<'a> {
+        SyntheticOpts {
+            ptq_tensors, separate_head, populate: true, layers: 2, attention_only: true,
+            embed: if separate_head { 4096 } else { 2048 }, ff: 512, vocab: 256,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires SM 6.1 and Lenovo NVRTC 12.9"]
+    fn rs07_ptq_mixed_inference() -> anyhow::Result<()> {
+        use super::super::{StreamFault, StreamHealth};
+        let dir = std::env::temp_dir().join(format!("rs07-ptq-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let segment = std::env::var("STRATA_PASCAL_ATTN_SEGMENT").unwrap_or_else(|_| "256".into());
+        for separate in [false, true] {
+            if !separate && segment != "256" { continue; }
+            let q2_path = dir.join("q2.gguf");
+            let ptq_path = dir.join("ptq.gguf");
+            let mut opts = ptq_fixture(separate, &[]);
+            let mixed = if separate {
+                opts.embed = 2560;
+                opts.ff = 9216;
+                opts.layers = 4;
+                opts.attention_only = false;
+                opts.ssm_value_heads = 32;
+                &["token_embd.weight", "output.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight"][..]
+            } else { MIXED_PTQ };
+            write_synthetic_bonsai_gguf(&q2_path, &opts)?;
+            opts.ptq_tensors = mixed;
+            write_synthetic_bonsai_gguf(&ptq_path, &opts)?;
+            let q2 = crate::gguf::Gguf::open(&q2_path)?;
+            let ptq = crate::gguf::Gguf::open(&ptq_path)?;
+            let q2 = Model::load(&q2)?;
+            let ptq = Model::load(&ptq)?;
+            let fault_layer = opts.layers as usize - 1;
+            let profiles = [0, 1, opts.layers as usize];
+            for resident in profiles {
+                let load = |model, allow_ptq| GpuModel::load_pascal_with_ptq_unpack(
+                    model, 0, 64, 16, 128 << 20, Some(resident), None, allow_ptq);
+                let prompt: Vec<u32> = (33..=51).collect();
+                let expected = {
+                    let mut gpu = load(&q2, false)?;
+                    [gpu.prefill(&prompt)?, gpu.step(52)?, gpu.step(53)?]
+                };
+                let mut gpu = load(&ptq, true)?;
+                assert_eq!(gpu.output.as_ref().unwrap().ty, GgmlType::Q2_0);
+                let got = [gpu.prefill(&prompt)?, gpu.step(52)?, gpu.step(53)?];
+                for (got, expected) in got.iter().zip(&expected) {
+                    compare("mixed PTQ vs equivalent Q2", got, expected, 1e-6, 1e-5)?;
+                }
+                if resident < opts.layers as usize {
+                    let stream = gpu.stream.as_ref().unwrap();
+                    let before = stream.htod_bytes.get();
+                    stream.fault.set(Some(StreamFault::BeforeUnpack(fault_layer)));
+                    assert!(format!("{:#}", gpu.step(54).unwrap_err()).contains(&format!("unpack blk.{fault_layer}")));
+                    assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
+                    assert!(gpu.step(54).is_err());
+                    assert!(before > 0);
+                    gpu.reset()?;
+                    compare("mixed PTQ after reset", &gpu.prefill(&prompt)?, &expected[0], 1e-6, 1e-5)?;
+                } else {
+                    assert!(gpu.stream_stats().is_none());
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF, SM 6.1, and the Lenovo CUDA environment"]
+    fn rs07_a_dense_streaming_profiles() -> anyhow::Result<()> {
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let prompt: Vec<u32> = (33..=97).collect();
+        let turn1: Vec<u32> = (33..=64).collect();
+        let mut turn2 = turn1[..24].to_vec();
+        turn2.extend(70..=85);
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let mut baseline_used = 0usize;
+        let mut prev_used = usize::MAX;
+        let mut baseline_greedy_tokens = Vec::new();
+        let mut baseline_greedy_logits = Vec::new();
+        let mut baseline_split_logits = Vec::new();
+        let mut baseline_turn1_logits = Vec::new();
+        let mut baseline_turn2_logits = Vec::new();
+        const EXPECTED_PASSES: u64 = 29;
+        const STREAM_BUF_BYTES: usize = 16_892_928;
+
+        for (label, resident, min_vram_saved, pass_bytes) in [
+            ("baseline_24", 24usize, 0usize, 0u64),
+            ("streaming_a_18_6", 18, 64 << 20, 97_099_776),
+            ("streaming_b_12_12", 12, 150 << 20, 196_328_448),
+            ("streaming_all_0_24", 0, 300 << 20, 392_656_896),
+        ] {
+            let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+            gpu.gpu.sync()?;
+            let (free, total) = gpu.gpu.mem_info()?;
+            let used = total - free;
+            let t0 = Instant::now();
+            let pf = gpu.prefill(&prompt)?;
+            let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
+            gpu.save_state()?;
+            let t1 = Instant::now();
+            let mut greedy_tokens = Vec::with_capacity(16);
+            let mut greedy_logits = vec![pf];
+            for _ in 0..16 {
+                let tok = argmax(greedy_logits.last().unwrap());
+                greedy_tokens.push(tok);
+                greedy_logits.push(gpu.step(tok)?);
+            }
+            let dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+            gpu.restore_state()?;
+            compare(&format!("{label} restore/replay"), &gpu.step(greedy_tokens[0])?, &greedy_logits[1], 1e-6, 1e-5)?;
+            gpu.reset()?;
+            gpu.prefill(&prompt[..17])?;
+            let split_logits = gpu.prefill(&prompt[17..])?;
+            compare(&format!("{label} split vs full prefill"), &split_logits, &greedy_logits[0], 1e-4, 0.002)?;
+            gpu.reset()?;
+            let (t1_logits, reused1) = gpu.prefill_cached(&turn1, 0, 24)?;
+            assert_eq!(reused1, 0);
+            let mut t1_tok = argmax(&t1_logits);
+            for _ in 0..2 { let l = gpu.step(t1_tok)?; t1_tok = argmax(&l); }
+            let (t2_logits, reused2) = gpu.prefill_cached(&turn2, 0, 32)?;
+            assert_eq!(reused2, 24);
+            eprintln!("{label}: prefill {:.3} ms, decode 16 tok {:.3} ms, stats {:?}", pf_ms, dec_ms, gpu.stream_stats());
+
+            if resident == 24 {
+                assert!(gpu.stream_stats().is_none());
+                baseline_used = used;
+                baseline_greedy_tokens = greedy_tokens;
+                baseline_greedy_logits = greedy_logits;
+                baseline_split_logits = split_logits;
+                baseline_turn1_logits = t1_logits;
+                baseline_turn2_logits = t2_logits;
+            } else {
+                assert!(used < prev_used);
+                assert!(baseline_used.saturating_sub(used) >= min_vram_saved);
+                assert_eq!(greedy_tokens, baseline_greedy_tokens);
+                for (i, (got, base)) in greedy_logits.iter().zip(&baseline_greedy_logits).enumerate() {
+                    compare(&format!("{label} greedy row {i} vs baseline"), got, base, 1e-6, 1e-5)?;
+                }
+                compare(&format!("{label} split prefill vs baseline"), &split_logits, &baseline_split_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn1 cached vs baseline"), &t1_logits, &baseline_turn1_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn2 cached vs baseline"), &t2_logits, &baseline_turn2_logits, 1e-6, 1e-5)?;
+                let (res, total_layers, buf_bytes, htod_bytes, htod_transfers) = gpu.stream_stats().context("expected stream stats")?;
+                assert_eq!((res, total_layers, buf_bytes), (resident, 24, STREAM_BUF_BYTES));
+                assert_eq!(htod_transfers, EXPECTED_PASSES * (24 - resident) as u64);
+                assert_eq!(htod_bytes, EXPECTED_PASSES * pass_bytes);
+            }
+            prev_used = used;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn rs07_prompt_ids() -> Vec<u32> { (33..=97).collect() }
+
+    #[allow(dead_code)]
+    fn rs07_write_logits(output: &str, logits: &[Vec<f32>], vocab: usize) -> anyhow::Result<()> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
+        for row in logits {
+            ensure!(row.len() == vocab && row.iter().all(|x| x.is_finite()), "invalid logits");
+            for value in row { file.write_all(&value.to_le_bytes())?; }
+        }
+        file.flush()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned RS07 9B GGUF, SM 6.1 and the Lenovo CUDA environment"]
+    fn rs07_bonsai_9b_logits() -> anyhow::Result<()> {
+        let path = std::env::var("RS07_9B_GGUF").context("set RS07_9B_GGUF")?;
+        let output = std::env::var("RS07_9B_LOGITS").context("set RS07_9B_LOGITS to a new output file")?;
+        let resident = std::env::var("RS07_RESIDENT_LAYERS").map_or(Ok(12), |n| n.parse::<usize>())?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 256, 32).is_err());
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+        let prompt = rs07_prompt_ids();
+        let decode = [100u32, 101, 102, 103];
+        let mut logits = vec![gpu.prefill(&prompt)?];
+        gpu.save_state()?;
+        for token in decode { logits.push(gpu.step(token)?); }
+        let pass_bytes = (resident..model.cfg.n_layer).try_fold(0u64, |total, il| {
+            super::super::stream_layer_layout(&model, il, false).map(|(_, bytes, _)| total + bytes as u64)
+        })?;
+        let (_, _, _, bytes, transfers) = gpu.stream_stats().context("expected 9B streaming")?;
+        assert_eq!(bytes, 7 * pass_bytes);
+        assert_eq!(transfers, 7 * (model.cfg.n_layer - resident) as u64);
+        gpu.restore_state()?;
+        compare("9B restored first decode", &gpu.step(decode[0])?, &logits[1], 1e-6, 1e-5)?;
+        gpu.reset()?;
+        gpu.prefill(&prompt[..17])?;
+        compare("9B split prefill", &gpu.prefill(&prompt[17..])?, &logits[0], 1e-4, 0.002)?;
+        compare("9B decode after split", &gpu.step(decode[0])?, &logits[1], 1e-4, 0.002)?;
+        rs07_write_logits(&output, &logits, model.cfg.n_vocab)
+    }
+
+    #[test]
+    fn rs07_g_rejects_invalid_generalized_geometry() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("rs07_g_invalid_{}.gguf", std::process::id()));
+        for bad in [
+            SyntheticOpts { heads: Some((25, 4)), ..Default::default() },
+            SyntheticOpts { heads: Some((36, 4)), ..Default::default() },
+            SyntheticOpts { heads: Some((24, 12)), ..Default::default() },
+            SyntheticOpts { ssm_value_heads: 49, ..Default::default() },
+        ] {
+            write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
+                layers: 4, embed: 1024, ff: 2048, hadamard_block: 128, separate_head: true, ..bad
+            })?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            if let Ok(model) = Model::load(&gguf) {
+                assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+            }
+        }
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
+            layers: 4, embed: 1024, ff: 2048, heads: Some((24, 4)), ssm_value_heads: 48,
+            hadamard_block: 1024, separate_head: true, ..Default::default()
+        })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let mut model = Model::load(&gguf)?;
+        model.cfg.k_interleave = true;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        model.cfg.k_interleave = false;
+        model.cfg.ssm_d_state = 64;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        model.cfg.ssm_d_state = 128;
+        model.cfg.n_expert = 8;
+        model.cfg.n_expert_used = 2;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM 6.1"]
+    fn rs07_g_ptq_mixed_inference_24_4_48() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07-g-ptq-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let q2_path = dir.join("q2.gguf");
+        let ptq_path = dir.join("ptq.gguf");
+        let base_opts = SyntheticOpts {
+            name: "Synthetic 24/4/48", layers: 4, vocab: 128, embed: 1024, ff: 2048,
+            heads: Some((24, 4)), head_dim: 256, ssm_value_heads: 48, hadamard_block: 1024,
+            separate_head: true, ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&q2_path, &base_opts)?;
+        write_synthetic_bonsai_gguf(&ptq_path, &SyntheticOpts {
+            ptq_tensors: &["token_embd.weight", "output.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight"],
+            ..base_opts
+        })?;
+        let (q2_gguf, ptq_gguf) = (crate::gguf::Gguf::open(&q2_path)?, crate::gguf::Gguf::open(&ptq_path)?);
+        let (q2_model, ptq_model) = (Model::load(&q2_gguf)?, Model::load(&ptq_gguf)?);
+        let prompt = [1u32, 7, 19, 3, 25];
+        let mut q2 = GpuModel::load_pascal_with_ptq_unpack(&q2_model, 0, 256, 32, 64 << 20, Some(0), None, false)?;
+        let want_prefill = q2.prefill(&prompt)?;
+        q2.save_state()?;
+        let want_decode = q2.step(11)?;
+        q2.restore_state()?;
+        compare("rs07-g q2 restore", &q2.step(11)?, &want_decode, 1e-6, 1e-5)?;
+        drop(q2);
+
+        for resident in [0, 2] {
+            let mut ptq = GpuModel::load_pascal_with_ptq_unpack(&ptq_model, 0, 256, 32, 64 << 20, Some(resident), None, true)?;
+            compare(&format!("rs07-g ptq r{resident} prefill"), &ptq.prefill(&prompt)?, &want_prefill, 1e-6, 1e-5)?;
+            ptq.save_state()?;
+            compare(&format!("rs07-g ptq r{resident} decode"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
+            ptq.restore_state()?;
+            compare(&format!("rs07-g ptq r{resident} restore"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
