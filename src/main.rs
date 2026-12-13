@@ -7334,6 +7334,11 @@ mod flag_tests {
             "--pascal-resident-layers", "18", "--pascal-ptq-unpack",
         ]).unwrap().cmd.unwrap();
         super::check_pascal_cmd(&valid).unwrap();
+        let router = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "serve", "--router", "models.toml", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0",
+        ]).unwrap().cmd.unwrap();
+        let err = super::check_pascal_cmd(&router).unwrap_err().to_string();
+        assert!(err.contains("--router"), "{err}");
     }
 
     #[test]

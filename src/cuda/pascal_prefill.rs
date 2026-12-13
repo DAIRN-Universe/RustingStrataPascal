@@ -2,6 +2,8 @@
 use std::fmt::Write;
 
 pub(super) const THREADS: u32 = 256;
+#[cfg(test)]
+mod hardware;
 const BK: usize = 32;
 pub(super) const SEGMENTS: [usize; 2] = [64, 128];
 
