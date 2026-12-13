@@ -723,7 +723,7 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_valid: bool, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
@@ -782,6 +782,8 @@ pub struct GpuModel<'a> {
     /// DeltaNet (conv, s) copies per recurrent layer and the position, for `restore_state`.
     saved: Vec<(Buf, Buf)>,
     saved_pos: usize,
+    /// Whether `saved` / `saved_pos` hold a live checkpoint not yet cleared by `reset()`.
+    saved_valid: bool,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
     /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
@@ -1885,7 +1887,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_valid: false, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1894,6 +1896,8 @@ impl<'a> GpuModel<'a> {
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
+        self.saved_valid = false;
+        self.saved_pos = 0;
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
@@ -2178,6 +2182,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.rope_offset, &mut q.rope);
         std::mem::swap(&mut self.saved, &mut q.saved);
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
+        std::mem::swap(&mut self.saved_valid, &mut q.saved_valid);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
@@ -2935,6 +2940,7 @@ impl<'a> GpuModel<'a> {
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
+        self.saved_valid = true;
         self.saved_ids.clear();
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
         Ok(())
@@ -3452,6 +3458,7 @@ impl<'a> GpuModel<'a> {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
             for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
             (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            q.saved_valid = true;
             p = q.next.as_deref_mut();
         }
         self.reply_kept = false;
@@ -3560,6 +3567,7 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `save_state`.
     pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        ensure!(self.saved_valid, "restore_state without valid save_state");
         let g = &self.gpu;
         let mut it = self.saved.iter();
         for l in &self.layers {
