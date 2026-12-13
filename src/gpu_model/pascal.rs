@@ -336,9 +336,29 @@ fn check_dense_inventory(m: &Model<'_>, allow_ptq: bool) -> anyhow::Result<usize
 
 #[cfg(test)]
 mod tests {
-    use super::{check_model, GgmlType, Model};
+    use super::{check_model, GgmlType, GpuModel, Mixer, Model};
+    use crate::backend::{Backend, Buf, GpuTensor};
+    use anyhow::{Context, ensure};
     use half::f16;
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[allow(dead_code)]
+    fn compare(label: &str, got: &[f32], reference: &[f32], rel_limit: f64, abs_limit: f64) -> anyhow::Result<()> {
+        ensure!(got.len() == reference.len() && !got.is_empty(), "{label}: mismatched lengths");
+        let (mut sq, mut norm, mut abs) = (0.0, 0.0, 0.0_f64);
+        for (&a, &b) in got.iter().zip(reference) {
+            ensure!(a.is_finite() && b.is_finite(), "{label}: non-finite value");
+            let (a, b) = (f64::from(a), f64::from(b));
+            sq += (a - b).powi(2);
+            norm += b * b;
+            abs = abs.max((a - b).abs());
+        }
+        let rel = (sq / norm.max(1e-30)).sqrt();
+        eprintln!("{label}: relative L2 {rel:.6e}, max abs {abs:.6e}");
+        ensure!(rel <= rel_limit && abs <= abs_limit, "{label}: exceeds {rel_limit} relative L2 or {abs_limit} max abs");
+        Ok(())
+    }
 
     struct SyntheticOpts<'a> {
         arch: &'a str,
@@ -848,6 +868,252 @@ mod tests {
         drop(model);
         drop(gguf);
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    struct StubBackend(AtomicU64);
+
+    impl StubBackend {
+        fn new() -> Box<dyn Backend> { Box::new(Self(AtomicU64::new(0x1000))) }
+    }
+
+    impl Backend for StubBackend {
+        fn name(&self) -> &'static str { "stub" }
+        fn device(&self) -> String { "stub".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let len = bytes.max(1);
+            let addr = self.0.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
+            Ok(Buf::new(addr, len, ()))
+        }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
+        fn dtod(&self, _src: &Buf, _so: usize, _dst: &Buf, _doff: usize, _bytes: usize) -> anyhow::Result<()> { Ok(()) }
+        fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((4 << 30, 8 << 30)) }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn graph(&self, _key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+            let mut v = vec![0u32; words.max(1)].into_boxed_slice();
+            let ptr = v.as_mut_ptr();
+            let addr = self.0.fetch_add(((words.max(1) * 4) as u64).next_multiple_of(256), Ordering::Relaxed);
+            Ok((Buf::new(addr, words.max(1) * 4, v), ptr))
+        }
+        fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
+        fn kv_rows(&self) -> bool { true }
+        fn hadamard(&self, _x: u64, _u: u64, _s: u64, _p: u64, _o: u64, _n: usize, _b: usize, _r: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _sp: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn gemm_dense(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemvn(&self, _w: &GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemvq(&self, _w: &GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn dequant(&self, _w: &GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn hc_silu(&self, _x: u64, _sc: f32, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { Ok(()) }
+        fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _n: usize, _r: usize, _eps: f32, _p: usize, _nr: usize, _step: u64, _base: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_silu(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+        fn deltanet(&self, _y: u64, _s: u64, _b: u64, _g: u64, _d: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _i: bool, _dk: usize, _dv: usize, _sc: f32, _t: usize, _ych: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_seq(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dflash2_conv(&self, _x: u64, _dw: u64, _base: u64, _out: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _part: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine_seq(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _step: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wts: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+        fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wts: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _step: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _step: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn issue4_saved_valid_and_stream_fault_recovery() -> anyhow::Result<()> {
+        use super::super::{StreamFault, StreamHealth, build_dense_stream};
+
+        let dir = std::env::temp_dir().join(format!("issue4_safety_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("tiny_qwen35.gguf");
+        let opts = SyntheticOpts {
+            layers: 4,
+            vocab: 64,
+            embed: 1024,
+            ff: 2048,
+            heads: Some((8, 2)),
+            head_dim: 128,
+            ssm_value_heads: 16,
+            hadamard_block: 512,
+            populate: true,
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        let mut gm = GpuModel::load_slots(&model, StubBackend::new(), 64, 16, 0, 2)?;
+
+        // 1. Issue #4 non-streaming saved_valid & multi-slot checks.
+        assert!(!gm.saved_valid);
+        assert!(gm.restore_state().unwrap_err().to_string().contains("without valid save_state"));
+        gm.prefill(&[1, 2, 3])?;
+        gm.save_state()?;
+        assert!(gm.saved_valid && gm.saved_pos == 3);
+        gm.restore_state()?;
+
+        // Slot 1 must remain invalid after saving only slot 0, and returning to slot 0 preserves it.
+        gm.use_slot(1);
+        assert!(!gm.saved_valid);
+        assert!(gm.restore_state().is_err());
+        gm.use_slot(0);
+        assert!(gm.saved_valid);
+        gm.restore_state()?;
+
+        // reset() must clear saved_valid so restore_state() cannot load zeroed buffers.
+        gm.reset()?;
+        assert!(!gm.saved_valid && gm.saved_pos == 0);
+        assert!(gm.restore_state().unwrap_err().to_string().contains("without valid save_state"));
+
+        // 2. Streaming fault lifecycle, ResetRequired gate, recovery, and ReloadRequired gate.
+        let (stream, _) = build_dense_stream(&model, &*gm.gpu, 1, None)?;
+        gm.stream = Some(stream);
+        gm.prefill(&[1, 2, 3, 4])?;
+        gm.save_state()?;
+        assert!(gm.stream.as_ref().unwrap().saved_valid);
+
+        gm.stream.as_ref().unwrap().fault.set(Some(StreamFault::BetweenLayers(1)));
+        let err = gm.step(5).unwrap_err();
+        assert!(format!("{err:#}").contains("BetweenLayers(1)"));
+        assert!(gm.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
+        assert!(!gm.saved_valid && !gm.stream.as_ref().unwrap().saved_valid);
+        for blocked in [
+            gm.step(5).unwrap_err(),
+            gm.verify(&[5]).unwrap_err(),
+            gm.prefill(&[5]).unwrap_err(),
+            gm.save_state().unwrap_err(),
+            gm.restore_state().unwrap_err(),
+        ] {
+            assert!(blocked.to_string().contains("reset the sequence"), "{blocked:#}");
+        }
+
+        gm.reset()?;
+        assert!(gm.stream.as_ref().unwrap().health == StreamHealth::Ready);
+        assert!(gm.restore_state().is_err());
+
+        gm.stream.as_ref().unwrap().fault.set(Some(StreamFault::ResetSync));
+        let fatal = gm.reset().unwrap_err();
+        assert!(format!("{fatal:#}").contains("ResetSync"));
+        assert!(gm.stream.as_ref().unwrap().health == StreamHealth::ReloadRequired);
+        assert!(gm.reset().unwrap_err().to_string().contains("reload the model"));
+        assert!(gm.step(5).unwrap_err().to_string().contains("reload the model"));
+
+        drop(gm);
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF and the Lenovo SM 6.1 CUDA environment"]
+    fn rs07_partial_forward_requires_reset() -> anyhow::Result<()> {
+        use super::super::{StreamFault, StreamHealth};
+
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(0), None)?;
+        ensure!(matches!(gpu.layers[0].mixer, Mixer::Delta { .. }), "fixture needs a DeltaNet first layer");
+        let prompt: Vec<u32> = (33..=67).collect();
+        let next = 100;
+
+        let current_state = |gpu: &GpuModel<'_>| -> anyhow::Result<Vec<u8>> {
+            let Mixer::Delta { s, .. } = &gpu.layers[0].mixer else { unreachable!() };
+            gpu.gpu.get(&s[0], 0, s[0].len())
+        };
+        let first = gpu.prefill(&prompt)?;
+        let expected = gpu.step(next)?;
+        let expected_state = current_state(&gpu)?;
+        let expected_greedy = gpu.step_greedy(101)?;
+
+        #[derive(Clone, Copy)]
+        enum Operation { Decode, Greedy, Prefill, CachedPrefill }
+        use Operation::*;
+        for (fault, op) in [
+            (StreamFault::AfterUpload(1), Decode),
+            (StreamFault::AfterRecurrent(0), Decode),
+            (StreamFault::BetweenLayers(0), Decode),
+            (StreamFault::ReadLogits, Decode),
+            (StreamFault::FinalSync, Greedy),
+            (StreamFault::FinalSync, Prefill),
+            (StreamFault::AfterRecurrent(0), CachedPrefill),
+        ] {
+            gpu.reset()?;
+            gpu.stash(&[])?;
+            compare("fault fixture prefix", &gpu.prefill(&prompt)?, &first, 1e-6, 1e-5)?;
+            gpu.save_state()?;
+            gpu.saved_ids = prompt.clone();
+            let parked = gpu.snapshot_saved(usize::MAX)?.context("fixture must create a parked state")?;
+            gpu.parked.push(parked);
+            let before = current_state(&gpu)?;
+            gpu.stream.as_ref().unwrap().fault.set(Some(fault));
+            let error = match op {
+                Decode => gpu.step(next).unwrap_err(),
+                Greedy => gpu.step_greedy(next).unwrap_err(),
+                Prefill => gpu.prefill(&[next]).unwrap_err(),
+                CachedPrefill => gpu.prefill_cached(&[prompt.as_slice(), &[next]].concat(), 0, prompt.len()).unwrap_err(),
+            };
+            assert!(format!("{error:#}").contains(&format!("injected Pascal stream failure: {fault:?}")));
+            gpu.gpu.sync()?;
+            let partial = current_state(&gpu)?;
+            if matches!(fault, StreamFault::AfterUpload(1) | StreamFault::AfterRecurrent(0) | StreamFault::BetweenLayers(0)) {
+                assert_ne!(partial, before, "{fault:?} must leave a real recurrent write");
+            }
+
+            assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
+            assert!(!gpu.stream.as_ref().unwrap().saved_valid);
+            assert!(gpu.saved_ids.is_empty() && gpu.sys.is_none() && gpu.parked.is_empty());
+            let stats = gpu.stream_stats();
+            for e in [
+                gpu.step(next).unwrap_err(),
+                gpu.step_greedy(next).unwrap_err(),
+                gpu.verify(&[next]).unwrap_err(),
+                gpu.prefill(&prompt).unwrap_err(),
+                gpu.prefill_cached(&prompt, 0, 32).unwrap_err(),
+                gpu.save_state().unwrap_err(),
+                gpu.restore_state().unwrap_err(),
+            ] {
+                assert!(e.to_string().contains("reset the sequence"), "{e:#}");
+            }
+            assert_eq!(gpu.stream_stats(), stats, "blocked operations staged weights");
+            assert_eq!(current_state(&gpu)?, partial, "blocked operations reapplied a recurrent transition");
+
+            gpu.reset()?;
+            assert!(gpu.restore_state().is_err(), "reset must invalidate the old checkpoint");
+            compare("prefix replay after reset", &gpu.prefill(&prompt)?, &first, 1e-6, 1e-5)?;
+            gpu.save_state()?;
+            compare("decode after reset", &gpu.step(next)?, &expected, 1e-6, 1e-5)?;
+            assert_eq!(current_state(&gpu)?, expected_state, "a single transition must reproduce the original state");
+            assert_eq!(gpu.step_greedy(101)?, expected_greedy);
+            gpu.restore_state()?;
+            compare("decode after confirmed restore", &gpu.step(next)?, &expected, 1e-6, 1e-5)?;
+        }
+
+        gpu.stream.as_ref().unwrap().fault.set(Some(StreamFault::ResetSync));
+        let error = gpu.reset().unwrap_err();
+        assert!(format!("{error:#}").contains("injected Pascal stream failure: ResetSync"));
+        assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ReloadRequired);
+        assert!(gpu.reset().unwrap_err().to_string().contains("reload the model"));
+        assert!(gpu.step(next).unwrap_err().to_string().contains("reload the model"));
         Ok(())
     }
 }

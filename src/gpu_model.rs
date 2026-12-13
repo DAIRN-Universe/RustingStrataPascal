@@ -639,7 +639,7 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_valid: bool, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
@@ -698,6 +698,8 @@ pub struct GpuModel<'a> {
     /// DeltaNet (conv, s) copies per recurrent layer and the position, for `restore_state`.
     saved: Vec<(Buf, Buf)>,
     saved_pos: usize,
+    /// Whether `saved` / `saved_pos` hold a live checkpoint not yet cleared by `reset()` or invalidated.
+    saved_valid: bool,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
     /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
@@ -923,6 +925,29 @@ struct DenseStream {
     ptq: Option<PascalPtqUpload>,
     htod_bytes: std::cell::Cell<u64>,
     htod_transfers: std::cell::Cell<u64>,
+    health: StreamHealth,
+    saved_valid: bool,
+    #[cfg(test)]
+    fault: std::cell::Cell<Option<StreamFault>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamHealth {
+    Ready,
+    ResetRequired,
+    ReloadRequired,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StreamFault {
+    AfterUpload(usize),
+    BeforeUnpack(usize),
+    AfterRecurrent(usize),
+    BetweenLayers(usize),
+    ReadLogits,
+    FinalSync,
+    ResetSync,
 }
 
 const STREAM_ALIGN: usize = arena::CHUNK_ALIGN;
@@ -1080,6 +1105,10 @@ fn build_dense_stream(m: &Model<'_>, gpu: &dyn Backend, resident_layers: usize, 
         ptq,
         htod_bytes: std::cell::Cell::new(0),
         htod_transfers: std::cell::Cell::new(0),
+        health: StreamHealth::Ready,
+        saved_valid: false,
+        #[cfg(test)]
+        fault: Default::default(),
     }, map))
 }
 
@@ -1172,6 +1201,61 @@ impl<'a> GpuModel<'a> {
 
     fn graph_allowed(&self) -> bool { !self.lora_host && self.stream.is_none() }
 
+    pub(super) fn check_stream_ready(&self) -> anyhow::Result<()> {
+        match self.stream.as_ref().map(|s| s.health) {
+            Some(StreamHealth::ResetRequired) =>
+                bail!("Pascal sequence state is invalid; reset the sequence before continuing"),
+            Some(StreamHealth::ReloadRequired) =>
+                bail!("Pascal CUDA recovery failed or the CUDA context is unusable; reload the model or restart the process"),
+            _ => Ok(()),
+        }
+    }
+
+    fn invalidate_stream(&mut self, health: StreamHealth) {
+        self.saved_valid = false;
+        self.saved_pos = 0;
+        self.saved_ids.clear();
+        self.sys = None;
+        self.parked.clear();
+        self.reply_base.clear();
+        self.reply_mark = 0;
+        if let Some(stream) = self.stream.as_mut() {
+            if stream.health != StreamHealth::ReloadRequired { stream.health = health; }
+            stream.saved_valid = false;
+        }
+    }
+
+    pub(super) fn stream_operation<T>(&mut self, work: impl FnOnce(&mut Self) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.check_stream_ready()?;
+        if self.stream.is_none() { return work(self); }
+        let result = work(self).and_then(|value| {
+            self.check_stream_ready()?;
+            self.gpu.sync()?;
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::FinalSync)?;
+            Ok(value)
+        });
+        result.map_err(|error| {
+            if pascal::cuda_context_lost(&error)
+                || self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ReloadRequired) {
+                self.invalidate_stream(StreamHealth::ReloadRequired);
+                error.context("unrecoverable Pascal CUDA error; reload the model or restart the process")
+            } else {
+                self.invalidate_stream(StreamHealth::ResetRequired);
+                error.context("Pascal sequence invalidated; reset before continuing")
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_stream_fault(&self, point: StreamFault) -> anyhow::Result<()> {
+        if let Some(stream) = &self.stream && stream.fault.get() == Some(point) {
+            stream.fault.set(None);
+            bail!("injected Pascal stream failure: {point:?}");
+        }
+        Ok(())
+    }
+
     /// Synchronously copy streamed layer `il` into the reusable GPU buffer before executing it.
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
@@ -1195,8 +1279,11 @@ impl<'a> GpuModel<'a> {
                 let src = bytes.get(s.source.offset..end).context("invalid stream source tensor extent")?;
                 let dst = s.compute.view(buf)?;
                 if s.source.ty == GgmlType::PTQ1_0 {
-                    ptq.upload(&*self.gpu, src, &dst, || Ok(()))
-                        .with_context(|| format!("unpack blk.{il}.{}", s.name))?;
+                    ptq.upload(&*self.gpu, src, &dst, || {
+                        #[cfg(test)]
+                        self.inject_stream_fault(StreamFault::BeforeUnpack(il))?;
+                        Ok(())
+                    }).with_context(|| format!("unpack blk.{il}.{}", s.name))?;
                 } else {
                     self.gpu.htod(src, &dst, 0)?;
                 }
@@ -1207,6 +1294,8 @@ impl<'a> GpuModel<'a> {
         self.gpu.sync()?;
         ds.htod_bytes.set(ds.htod_bytes.get().checked_add(u64::try_from(uploaded)?).context("dense stream H2D byte counter overflow")?);
         ds.htod_transfers.set(ds.htod_transfers.get().checked_add(u64::try_from(transfers)?).context("dense stream H2D transfer counter overflow")?);
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::AfterUpload(il))?;
         Ok(())
     }
 
@@ -2072,7 +2161,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_valid: false, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ptq_embedding })
@@ -2080,7 +2169,37 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        if let Some(stream) = self.stream.as_mut() {
+            if stream.health == StreamHealth::ReloadRequired { return self.check_stream_ready(); }
+            stream.health = StreamHealth::ResetRequired;
+            stream.saved_valid = false;
+            // Drain all streams before touching state, even after failed submission or stream joins.
+            let result: anyhow::Result<()> = (|| {
+                self.gpu.sync_freed()?;
+                self.reset_inner()?;
+                self.gpu.sync_freed()?;
+                #[cfg(test)]
+                self.inject_stream_fault(StreamFault::ResetSync)?;
+                Ok(())
+            })();
+            return match result {
+                Ok(()) => {
+                    self.stream.as_mut().unwrap().health = StreamHealth::Ready;
+                    Ok(())
+                }
+                Err(error) => {
+                    self.invalidate_stream(StreamHealth::ReloadRequired);
+                    Err(error).context("Pascal reset failed; reload the model or restart the process")
+                }
+            };
+        }
+        self.reset_inner()
+    }
+
+    fn reset_inner(&mut self) -> anyhow::Result<()> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
+        self.saved_valid = false;
+        self.saved_pos = 0;
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
@@ -2201,6 +2320,8 @@ impl<'a> GpuModel<'a> {
     /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
     pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        self.check_stream_ready()?;
+        anyhow::ensure!(self.stream.is_none(), "image prompts are unsupported with dense layer streaming");
         let r = self.prefill_image_body(p, embs, hashes, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
@@ -2364,6 +2485,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.rope_offset, &mut q.rope);
         std::mem::swap(&mut self.saved, &mut q.saved);
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
+        std::mem::swap(&mut self.saved_valid, &mut q.saved_valid);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
@@ -2964,6 +3086,9 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens (input in `x`, per-token values in `step_buf`) through this part and the
     /// parts after it. The last part's forward is left running, as `run` leaves it.
     fn pass(&mut self, nt: usize) -> anyhow::Result<()> {
+        if self.gpu.experimental_pascal() {
+            pascal::check_kv(self, nt)?;
+        }
         let t0 = std::time::Instant::now();
         self.run(nt)?;
         if self.next.is_none() { return Ok(()); }
@@ -3028,7 +3153,12 @@ impl<'a> GpuModel<'a> {
 
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.stream_operation(|model| model.step_inner(token))
+    }
+
+    fn step_inner(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
@@ -3041,6 +3171,8 @@ impl<'a> GpuModel<'a> {
         self.pass(1)?;
         let t2 = prof.then(std::time::Instant::now);
         let t = self.tail();
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?;
         if t.finish(1, gq_min(self.pos, 1), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?; }
         let t3 = prof.then(std::time::Instant::now);
@@ -3061,9 +3193,17 @@ impl<'a> GpuModel<'a> {
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() { self.check_pascal_decode_input(tokens)?; }
+        self.stream_operation(|model| model.verify_inner(tokens))
+    }
+
+    fn verify_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         let nvoc = self.m.cfg.n_vocab;
         self.verify_run(tokens)?;
         let t = self.tail();
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?;
         if t.finish(tokens.len(), gq_min(self.pos, tokens.len()), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?; }
         self.after_forward(tokens.len())?;
@@ -3072,6 +3212,18 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() { self.check_pascal_decode_input(tokens)?; }
+        self.stream_operation(|model| model.verify_greedy_inner(tokens, keep))
+    }
+
+    fn check_pascal_decode_input(&self, tokens: &[u32]) -> anyhow::Result<()> {
+        ensure!(tokens.len() == 1, "Pascal decode requires exactly one token");
+        ensure!(self.pos < self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        Ok(())
+    }
+
+    fn verify_greedy_inner(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
         // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -3091,6 +3243,8 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         let g = &t.gpu;
         g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut am: Vec<u32> = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         if t.finish(nt, gq_min(self.pos, nt), None)? {
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
@@ -3125,6 +3279,10 @@ impl<'a> GpuModel<'a> {
 
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
+        self.stream_operation(Self::save_state_inner)
+    }
+
+    fn save_state_inner(&mut self) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
@@ -3145,20 +3303,18 @@ impl<'a> GpuModel<'a> {
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
+        self.saved_valid = true;
+        if let Some(stream) = &mut self.stream { stream.saved_valid = true; }
         self.saved_ids.clear();
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
         Ok(())
     }
 
-    /// After a reply to a `prefill_cached` prompt: make the state after prompt + `fed` (the tokens decode fed) the
-    /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
-    /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
-    /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
-    /// (decode's `row`, which the next `spec_step` would read). `drop`: trailing tokens of `fed` the next history
-    /// leaves out (templates trim the reply's trailing whitespace); when the last `spec_step` verified them, the state
-    /// goes back to before them (`rollback`, as a rejected draft does), or to the state `mark_reply` saved there;
-    /// else the whole reply is kept.
     pub fn keep_reply(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
+        self.stream_operation(|model| model.keep_reply_inner(fed, row, drop))
+    }
+
+    fn keep_reply_inner(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
         let n = self.reply_base.len() + fed.len();
         if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
             crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
@@ -3210,6 +3366,10 @@ impl<'a> GpuModel<'a> {
     /// `row` the hidden row of the last): save the state here, as `keep_reply` would. A reply that ends in this
     /// whitespace keeps the state before it even when the last `spec_step` did not verify all of it.
     pub fn mark_reply(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
+        self.stream_operation(|model| model.mark_reply_inner(fed, row))
+    }
+
+    fn mark_reply_inner(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
         if self.reply_base.is_empty() || fed == 0 || self.pos != self.reply_base.len() + fed || self.windowed(self.cur)
             || self.ngram.is_some() || self.has_dflash() || self.has_ext_draft() { return Ok(()); }
         self.save_reply_state(row)?;
@@ -3256,10 +3416,12 @@ impl<'a> GpuModel<'a> {
             .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
     }
 
-    /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
-    /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
-        self.save_state()?;
+        self.stream_operation(|model| model.stash_inner(ids))
+    }
+
+    fn stash_inner(&mut self, ids: &[u32]) -> anyhow::Result<()> {
+        self.save_state_inner()?;
         if self.windowed(self.cur) {
             crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
             let mut p = Some(&mut *self);
@@ -3646,15 +3808,21 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
     pub fn unstash(&mut self) -> anyhow::Result<()> {
+        self.stream_operation(Self::unstash_inner)
+    }
+
+    fn unstash_inner(&mut self) -> anyhow::Result<()> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
             for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
             (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            q.saved_valid = true;
+            if let Some(stream) = &mut q.stream { stream.saved_valid = true; }
             p = q.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        self.restore_state_inner()
     }
 
     fn has_delta(&self) -> bool {
@@ -3759,6 +3927,12 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `save_state`.
     pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        self.stream_operation(Self::restore_state_inner)
+    }
+
+    fn restore_state_inner(&mut self) -> anyhow::Result<()> {
+        ensure!(self.saved_valid && self.stream.as_ref().is_none_or(|s| s.saved_valid),
+            "restore_state without valid save_state");
         let g = &self.gpu;
         let mut it = self.saved.iter();
         for l in &self.layers {
@@ -3786,7 +3960,7 @@ impl<'a> GpuModel<'a> {
             df.pos = self.pos;
             df.pend_ctx = 0;
         }
-        if let Some(n) = self.next.as_mut() { n.restore_state()?; }
+        if let Some(n) = self.next.as_mut() { n.restore_state_inner()?; }
         Ok(())
     }
 
@@ -3839,6 +4013,8 @@ impl<'a> GpuModel<'a> {
                 }
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::BetweenLayers(il))?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -5157,6 +5333,8 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
                     }
+                    #[cfg(test)]
+                    self.inject_stream_fault(StreamFault::AfterRecurrent(il))?;
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
                         g.gemm_dense(out, nt, p("o"), c.ssm_d_inner, p("mix"), ne, 0)?;
