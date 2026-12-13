@@ -4,7 +4,7 @@
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
 use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -143,6 +143,9 @@ pub struct Gpu {
     /// Launches so far in the current `batch` (usize::MAX outside one).
     nb: AtomicUsize,
     fns: HashMap<String, CudaFunction>,
+    pascal: bool,
+    pascal_validate_geometry: bool,
+    pascal_attn_segment: usize,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
     /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
@@ -346,7 +349,6 @@ const GRAPHS_MAX: usize = 32;
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
-    #[cfg(test)]
     const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0 } }
 
     /// The window-selected candidates: `STRATA_GEMM_BK` (M2-T3 C3, a multiple of 8), `STRATA_GEMM_MIN_BLOCKS`
@@ -463,6 +465,11 @@ pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
 /// `invalid value for --gpu-architecture` from being the first thing the user sees.
 fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
+    if cc == (6, 1) && nvrtc.0 != 12 {
+        return Some(format!(
+            "NVRTC {}.{} cannot compile for experimental Pascal sm_61: install CUDA toolkit/NVRTC 12.x",
+            nvrtc.0, nvrtc.1));
+    }
     (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
         "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x",
         nvrtc.0, nvrtc.1, cc.0, cc.1))
@@ -513,6 +520,57 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
     let src = source(k_mode, v_mode, gemm_tc);
     if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GemmMath { VoltaMma884, TensorCore, Fp32Fma }
+
+/// Compute-capability kernel capability policy shared by probe and device init.
+/// SM 6.1 is admitted only as an exact match under the opt-in Pascal profile; SM 70+ behavior stays unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelPolicy {
+    gemm: GemmMath,
+    int8_mma: bool,
+    dp4a_prefill: bool,
+    attention_f16x2: bool,
+    pascal_prefill: bool,
+}
+
+impl KernelPolicy {
+    fn for_device(cc: (i32, i32), name: &str, force_fma: bool, keep_tc: bool, no_dp4a_prefill: bool) -> Option<Self> {
+        let tu_fma = turing_fma(name, cc, force_fma, keep_tc);
+        let gemm = match cc {
+            (6, 1) => GemmMath::Fp32Fma,
+            c if c < (7, 0) => return None,
+            c if c < (7, 5) && !force_fma => GemmMath::VoltaMma884,
+            c if c < (7, 5) || tu_fma => GemmMath::Fp32Fma,
+            _ => GemmMath::TensorCore,
+        };
+        Some(Self {
+            gemm,
+            int8_mma: int8_gemm_arch(cc),
+            dp4a_prefill: tu_fma && !no_dp4a_prefill,
+            attention_f16x2: tu_fma,
+            pascal_prefill: cc == (6, 1),
+        })
+    }
+
+    fn device_source(self, k_mode: u32, v_mode: u32) -> String {
+        let base = device_source(k_mode, v_mode, self.gemm == GemmMath::VoltaMma884, self.gemm == GemmMath::Fp32Fma);
+        if self.pascal_prefill {
+            format!("#define DP4A_PREFILL 0\n#define ATTN_F16X2 0\n{base}")
+        } else {
+            base
+        }
+    }
+
+    fn kernel_names(self) -> Vec<String> {
+        let mut names = kernel_names_with(self.int8_mma, self.dp4a_prefill);
+        if !self.pascal_prefill {
+            names.extend(["minicpm5_moe_route", "minicpm5_router_topk", "minicpm5_sigmoid_mul"].map(String::from));
+        }
+        names
+    }
 }
 
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
@@ -662,8 +720,11 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache entry is
 /// no longer reusable and the run reports the missing library instead of silently reusing a cubin.
-fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
+fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<(Ptx, bool)> {
     let nvrtc = nvrtc::version();
+    if cc == (6, 1) && nvrtc.is_none() {
+        return Err(nvrtc::missing()).context("sm_61 requires a verified NVRTC 12.x version");
+    }
     // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
     if let Some(nv) = nvrtc {
         if let Some(msg) = arch_support_error(cc, nv) {
@@ -679,15 +740,21 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     if let Ok(b) = std::fs::read(&path) {
         // Refresh mtime so pruning below keeps a cubin that is still in use.
         let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        return Ok(Ptx::from_binary(b));
+        if cc == (6, 1) { crate::say!("sm_61 cubin cache hit: {} bytes ({})", b.len(), path.display()); }
+        return Ok((Ptx::from_binary(b), true));
     }
     // "CUDA init" lets `backend::open` fall back to Vulkan.
     if !nvrtc::present() { return Err(nvrtc::missing()).context("CUDA init"); }
     prune_ptx(&dir, std::time::Duration::from_secs(7 * 86400));
-    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
-    let b = nvrtc::cubin(src, arch)?;
+    let b = if cc == (6, 1) {
+        nvrtc::pascal_cubin(src, &format!("compiling CUDA kernels for {arch} with NVRTC {tag}"))?
+    } else {
+        crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
+        nvrtc::cubin(src, arch)?
+    };
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
-    Ok(Ptx::from_binary(b))
+    if cc == (6, 1) { crate::say!("sm_61 cubin compiled: {} bytes ({})", b.len(), path.display()); }
+    Ok((Ptx::from_binary(b), false))
 }
 
 /// Delete cached `.ptx`/`.cubin` files in `dir` not used for `age`; every kernel edit leaves a stale file behind.
@@ -794,70 +861,216 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
     }).collect()
 }
 
+fn cuda_context(device: usize) -> anyhow::Result<Arc<CudaContext>> {
+    if !unsafe { sys::is_culib_present() } {
+        return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
+    }
+    CudaContext::new(device).context("CUDA init")
+}
+
+fn load_functions(module: &Arc<CudaModule>, policy: KernelPolicy, cc: (i32, i32), optin: usize)
+    -> anyhow::Result<HashMap<String, CudaFunction>>
+{
+    let pascal = cc == (6, 1);
+    let turing = !policy.int8_mma && cc >= (7, 5);
+    let mut fns = HashMap::new();
+    // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
+    let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
+    let carveout_mode = carveout_mode();
+    for n in policy.kernel_names() {
+        let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
+        let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
+        if pascal {
+            // SM 6.1 has no opt-in headroom beyond the 48 KiB block limit.
+            let dynamic = f.get_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+                .with_context(|| format!("dynamic shared memory limit of {n}"))?;
+            anyhow::ensure!(dynamic >= 0 && stat + dynamic as usize <= optin,
+                "{n}: {stat} B static plus {dynamic} B max dynamic shared memory exceeds the {optin} B block budget");
+            anyhow::ensure!(f.binary_version().with_context(|| format!("binary version of {n}"))? == 61,
+                "{n} was not compiled for sm_61");
+            fns.insert(n, f);
+            continue;
+        }
+        let need = dyn_shmem_need(&n);
+        // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
+        let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
+        let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
+        if let Some(v) = set {
+            f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
+                .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
+        }
+        // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
+        // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
+        let co = if cc.0 < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
+        if let Some(p) = co {
+            f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
+                .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
+        }
+        if let Some((family, _)) = need {
+            let e = smem.entry(family).or_insert((stat, None, None));
+            e.0 = e.0.max(stat);
+            e.1 = e.1.max(set);
+            e.2 = e.2.max(co);
+        }
+        fns.insert(n, f);
+    }
+    for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+    Ok(fns)
+}
+
+/// Load and inspect the full SM 6.1 module under `STRATA_EXPERIMENTAL_PASCAL=1`.
+/// Returns whether the cubin came from disk.
+pub fn probe_pascal_module(device: usize) -> anyhow::Result<bool> {
+    let (_, _, cache_hit) = load_pascal_module(device)?;
+    Ok(cache_hit)
+}
+
+fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMap<String, CudaFunction>, bool)> {
+    anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
+        "the Pascal module probe requires STRATA_EXPERIMENTAL_PASCAL=1");
+    let ctx = cuda_context(device)?;
+    let cc = ctx.compute_capability()?;
+    anyhow::ensure!(cc == (6, 1), "the Pascal module probe requires sm_61, found sm_{}{}", cc.0, cc.1);
+    let name = ctx.name()?;
+    let baseline = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
+    let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
+    anyhow::ensure!(baseline == PASCAL_SHARED_LIMIT as i32 && optin == baseline,
+        "unexpected sm_61 shared memory limits: {baseline} B baseline, {optin} B opt-in");
+    crate::say!("CUDA probe on device {device} ({name}), sm_61, {baseline} B baseline / {optin} B opt-in");
+
+    let policy = KernelPolicy::for_device(cc, &name, false, false, false).context("no sm_61 kernel policy")?;
+    let src = policy.device_source(0, 0);
+    let (image, cache_hit) = ptx(&src, "sm_61", cc)?;
+    let module = ctx.load_module(image).context("load full sm_61 cubin")?;
+    let fns = load_functions(&module, policy, cc, baseline as usize)?;
+    let expected = policy.kernel_names().len();
+    anyhow::ensure!(fns.len() == expected, "expected {expected} sm_61 functions, resolved {}", fns.len());
+    Ok((ctx, fns, cache_hit))
+}
+
+pub(crate) const PASCAL_SHARED_LIMIT: usize = 49_152;
+pub(crate) const PASCAL_MAX_CONTEXT: usize = 4096;
+pub(crate) const PASCAL_MAX_CHUNK: usize = 32;
+const PASCAL_MAX_KV_HEADS: usize = 8;
+const PASCAL_MAX_GQA_GROUP: usize = 8;
+pub(crate) const PASCAL_GQA_GROUPS: [usize; 4] = [1, 2, 4, 8];
+pub(crate) const PASCAL_PINNED_BYTES: usize = RING;
+pub(crate) const PASCAL_RUNTIME_BYTES: usize = 2 * SPLITK_SLOT * size_of::<f32>() + 2 * ROPE_CS * size_of::<f32>()
+    + (TOPK_MAX_ROWS * TOPK_MAX_K * (TOPK_PARTS + 1)) * (size_of::<f32>() + size_of::<i32>());
+
+pub(crate) fn check_pascal_q2_width(cols: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(cols <= PASCAL_SHARED_LIMIT && Gpu::xq_smem(GgmlType::Q2_0, cols) as usize <= PASCAL_SHARED_LIMIT,
+        "Pascal Q2_0 projection width {cols} exceeds the GEMV shared memory limit");
+    Ok(())
+}
+
+pub(crate) fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(matches!(hd, 64 | 128 | 256), "unsupported SM 6.1 attention head dimension {hd}");
+    anyhow::ensure!(nh > 0 && (1..=PASCAL_MAX_KV_HEADS).contains(&nkv) && nh.is_multiple_of(nkv),
+        "unsupported SM 6.1 attention head counts {nh}/{nkv}");
+    anyhow::ensure!((1..=PASCAL_MAX_GQA_GROUP).contains(&(nh / nkv)),
+        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be in 1..={PASCAL_MAX_GQA_GROUP}");
+    Ok(())
+}
+
+pub(crate) fn check_pascal_prefill_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    anyhow::ensure!(nkv == 2 && PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
+        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
+    Ok(())
+}
+
+pub(crate) fn check_pascal_decode_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    anyhow::ensure!((hd, nh, nkv) == (256, 8, 2),
+        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model decode is unvalidated");
+    Ok(())
+}
+
+pub(crate) fn check_pascal_model_attention(nh: usize, nkv: usize, hd: usize, validate: bool) -> anyhow::Result<()> {
+    if validate { check_pascal_attention_geometry(nh, nkv, hd) } else { check_pascal_decode_admission(nh, nkv, hd) }
+}
+
+pub(crate) fn pascal_decode_partials(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<i32> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    i32::try_from(nh * ATT_SPLITS * (hd + 2)).context("Pascal decode partial stride exceeds the kernel ABI")
+}
+
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        Self::open_device(device, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pascal(device: usize) -> anyhow::Result<Gpu> {
+        Self::new_pascal_profile(device, false, 512)
+    }
+
+    pub(crate) fn new_pascal_profile(device: usize, validate: bool, hadamard_block: usize) -> anyhow::Result<Gpu> {
+        anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
+            "SM 6.1 requires STRATA_EXPERIMENTAL_PASCAL=1");
+        let mut gpu = Self::open_device(device, true)?;
+        gpu.pascal_validate_geometry = validate;
+        if validate {
+            use sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK;
+            let f = gpu.fns.get("hadamard").context("missing Hadamard function")?;
+            let threads = f.get_attribute(CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
+            anyhow::ensure!(threads >= hadamard_block.min(1024) as i32
+                && f.shared_size_bytes()? as u32 <= gpu.max_smem,
+                "Hadamard block {hadamard_block} exceeds the Pascal launch limits");
+        }
+        Ok(gpu)
+    }
+
+    fn open_device(device: usize, pascal: bool) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
-        if !unsafe { sys::is_culib_present() } {
-            return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
-        }
-        let ctx = CudaContext::new(device).context("CUDA init")?;
+        let ctx = cuda_context(device)?;
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
-        if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
+        if pascal {
+            anyhow::ensure!((maj, min) == (6, 1), "experimental Pascal CUDA requires sm_61, found sm_{maj}{min}");
+            anyhow::ensure!(kv_k_mode == 0 && kv_v_mode == 0 && !llama_numerics(),
+                "experimental Pascal CUDA requires FP16 K/V and default activation numerics");
+            anyhow::ensure!(Tune::from_env() == Tune::def() && nvrtc::extra_opts().is_empty()
+                && ["STRATA_NO_DP4A", "STRATA_GEMM_TC", "STRATA_GEMV_BLOCK", "STRATA_GEMV_BLOCK_DENSE",
+                    "STRATA_RPW", "STRATA_RPW_DENSE"]
+                    .into_iter().all(|key| std::env::var_os(key).is_none()),
+                "experimental Pascal CUDA requires the validated default kernel settings");
+            use sys::CUdevice_attribute as Attr;
+            let baseline = ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
+            let optin = ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
+            anyhow::ensure!(baseline == PASCAL_SHARED_LIMIT as i32 && optin == baseline,
+                "unexpected sm_61 shared memory limits: {baseline} B baseline, {optin} B opt-in");
+        } else if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
         }
-        let int8_mma = maj >= 8;
         let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
             .unwrap_or(48 << 10).max(48 << 10) as u32;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
-        let gemm_fma = gemm_fma();
         let name = ctx.name().unwrap_or_default();
-        let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
-        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
-        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        let policy = KernelPolicy::for_device((maj, min), &name, gemm_fma(),
+            std::env::var_os("STRATA_GEMM_TC").is_some(), std::env::var_os("STRATA_NO_DP4A").is_some())
+            .context("no CUDA kernel policy for this device")?;
+        if pascal {
+            crate::say!("experimental Pascal CUDA: {name}, sm_61, FP16 KV, DP4A GEMV, FP32 FMA GEMM, CUDA Graph disabled");
+        } else {
+            crate::say!("{}", device_log(device, &name, arch, (maj, min), policy.gemm == GemmMath::Fp32Fma));
+        }
         let stream = ctx.new_stream()?;
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
-        let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
-        let i8_gemm = int8_gemm_arch((maj, min));
-        let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        let src = policy.device_source(kv_k_mode, kv_v_mode);
+        let (image, _) = ptx(&src, arch, (maj, min))?;
+        let module = ctx.load_module(image).context("load cubin")?;
+        let int8_mma = policy.int8_mma;
+        let i8_gemm = int8_mma;
+        let dp4a_gemm = policy.dp4a_prefill;
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
-        let mut fns = HashMap::new();
-        // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
-        let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
-        let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
-            let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
-            let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
-            let need = dyn_shmem_need(&n);
-            // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
-            let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
-            if let Some(v) = set {
-                f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
-                    .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
-            }
-            // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
-            // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
-            let co = if maj < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
-            if let Some(p) = co {
-                f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
-                    .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
-            }
-            if let Some((family, _)) = need {
-                let e = smem.entry(family).or_insert((stat, None, None));
-                e.0 = e.0.max(stat);
-                e.1 = e.1.max(set);
-                e.2 = e.2.max(co);
-            }
-            fns.insert(n, f);
-        }
-        for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        let mut fns = load_functions(&module, policy, (maj, min), optin)?;
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -868,7 +1081,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, pascal, pascal_validate_geometry: false, pascal_attn_segment: 256, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1507,6 +1720,7 @@ impl DeviceTimer for CudaTimer {
 }
 
 impl Backend for Gpu {
+    fn experimental_pascal(&self) -> bool { self.pascal }
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
@@ -1523,6 +1737,9 @@ impl Backend for Gpu {
             stream: self.stream.clone(),
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
+            pascal: self.pascal,
+            pascal_validate_geometry: self.pascal_validate_geometry,
+            pascal_attn_segment: self.pascal_attn_segment,
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
@@ -2861,6 +3078,38 @@ mod tests {
     #[test]
     fn arch_support_error_allows_sm80_on_cuda13() {
         assert_eq!(super::arch_support_error((8, 0), (13, 0)), None);
+        assert_eq!(super::arch_support_error((6, 1), (12, 9)), None);
+        assert!(super::arch_support_error((6, 1), (13, 0)).is_some());
+        assert!(super::arch_support_error((6, 1), (11, 8)).is_some());
+    }
+
+    #[test]
+    fn pascal_kernel_policy_and_admission_bounds() {
+        use super::{GemmMath, KernelPolicy, check_pascal_decode_admission, check_pascal_model_attention,
+            check_pascal_prefill_admission, check_pascal_q2_width, pascal_decode_partials};
+
+        assert_eq!(KernelPolicy::for_device((6, 0), "Tesla P100", false, false, false), None);
+        let p = KernelPolicy::for_device((6, 1), "NVIDIA GeForce GTX 1050", false, false, false).unwrap();
+        assert_eq!(p.gemm, GemmMath::Fp32Fma);
+        assert!(!p.int8_mma && !p.dp4a_prefill && !p.attention_f16x2 && p.pascal_prefill);
+        let src = p.device_source(0, 0);
+        assert!(src.contains("#define MMA_FMA 1\n"));
+        assert!(src.contains("#define DP4A_PREFILL 0\n"));
+        assert!(src.contains("#define ATTN_F16X2 0\n"));
+        // Non-Pascal sources remain byte-for-byte identical to upstream device_source.
+        for (cc, name, fma) in [((7, 0), "Tesla V100", false), ((7, 5), "NVIDIA GeForce GTX 1660 SUPER", false), ((8, 6), "RTX 3060", false)] {
+            let np = KernelPolicy::for_device(cc, name, fma, false, false).unwrap();
+            assert_eq!(np.device_source(0, 0), super::device_source(0, 0, np.gemm == GemmMath::VoltaMma884, np.gemm == GemmMath::Fp32Fma));
+        }
+        assert_eq!(p.kernel_names().len(), 524);
+        assert!(check_pascal_prefill_admission(8, 2, 256).is_ok());
+        assert!(check_pascal_decode_admission(8, 2, 256).is_ok());
+        assert!(check_pascal_decode_admission(16, 4, 256).is_err());
+        assert!(check_pascal_model_attention(16, 4, 256, true).is_ok());
+        assert!(check_pascal_model_attention(36, 4, 256, true).is_err());
+        assert!(check_pascal_q2_width(12288).is_ok());
+        assert!(check_pascal_q2_width(50000).is_err());
+        assert!(pascal_decode_partials(16, 4, 256).is_ok());
     }
 
     #[test]
