@@ -1038,7 +1038,7 @@ impl GpuModel<'_> {
                     }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
-                        1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
+                        1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos, None)?;
                     g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
                 }
@@ -1066,6 +1066,23 @@ impl GpuModel<'_> {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+                    let lengths = if g.experimental_pascal() {
+                        let slab_floats = pf.slab.len() / std::mem::size_of::<f32>();
+                        anyhow::ensure!(l.a < l.b && l.b < l.c && l.c < l.d && l.d < l.e && l.e <= slab_floats,
+                            "Pascal attention scratch regions exceed the slab");
+                        anyhow::ensure!(t * nh * qs <= l.b - l.a && t * nh * hd <= l.c - l.b
+                            && 3 * n * kv <= l.d - l.c && t * nh * hd <= l.e - l.d
+                            && self.step_buf.len() >= 2 * std::mem::size_of::<i32>(),
+                            "Pascal attention scratch regions are too small");
+                        Some(crate::backend::PrefillLengths {
+                            q: l.c - l.b,
+                            out: l.e - l.d,
+                            gate: Some(l.b - l.a),
+                            k: kc[self.cur].len() / std::mem::size_of::<u16>(),
+                            v: vc[self.cur].len() / std::mem::size_of::<u16>(),
+                            step: self.step_buf.len() / std::mem::size_of::<i32>(),
+                        })
+                    } else { None };
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
@@ -1128,7 +1145,7 @@ impl GpuModel<'_> {
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
                     } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos, lengths)?;
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
