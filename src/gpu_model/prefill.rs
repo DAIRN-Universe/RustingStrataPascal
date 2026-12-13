@@ -514,6 +514,7 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        anyhow::ensure!(!self.gpu.experimental_pascal(), "prompt caching is unsupported on SM 6.1 CUDA");
         let r = self.prefill_cached_body(tokens, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
@@ -608,6 +609,7 @@ impl GpuModel<'_> {
     /// the jobs' slots are reset.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        anyhow::ensure!(!self.gpu.experimental_pascal(), "slot prefill is unsupported on SM 6.1 CUDA");
         let r = self.prefill_slots_run(jobs, between);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
@@ -710,6 +712,7 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.gpu.experimental_pascal(), "batched prefill is unsupported on SM 6.1 CUDA");
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
@@ -1636,6 +1639,7 @@ impl GpuModel<'_> {
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        anyhow::ensure!(!self.gpu.experimental_pascal(), "slot batching is unsupported on SM 6.1 CUDA");
         let t = rows.len();
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");

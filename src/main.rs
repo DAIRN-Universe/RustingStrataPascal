@@ -887,6 +887,24 @@ impl Engine {
         Ok(())
     }
 
+    fn check_pascal_options(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gpu && self.backend.as_deref() == Some("cuda") && self.device.len() == 1
+            && self.split.is_none() && self.rpc.is_empty() && self.parallel <= 1 && !self.cpu_fallback,
+            "experimental Pascal requires --gpu --backend cuda and one local device");
+        anyhow::ensure!(matches!(self.chunk, None | Some(ChunkArg::Fixed(0))),
+            "experimental Pascal requires token-by-token execution (--chunk 0)");
+        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        anyhow::ensure!(k == "f16" && v == "f16" && !self.llama_numerics,
+            "experimental Pascal requires FP16 KV and default activation numerics");
+        anyhow::ensure!(self.mtp.unwrap_or(0) == 0 && self.aux_model_path().is_none()
+            && self.spec_type == "none" && self.lookup_cache_static.is_none() && self.lookup_cache_dynamic.is_none()
+            && self.prompt_cache.is_none() && self.lora.is_empty() && self.ple.is_none()
+            && !self.prefill_cpu && self.cpu_frac.is_none() && self.host_share == 0 && !self.no_fused
+            && !self.fast_cpu && self.tail_skip == 0,
+            "experimental Pascal does not support drafts, prompt caches, adapters, or CPU inference options");
+        Ok(())
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -897,6 +915,13 @@ impl Engine {
                 say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, room >> 20);
                 self.cache_ram = (room >> 20) as usize;
             }
+        }
+        if rusting_strata::cuda::pascal_requested() {
+            self.check_pascal_options()?;
+            let margin = vram_margins(&self.margin_spec(), &self.device)?[0]
+                .checked_mul(1 << 20).context("Pascal VRAM margin is too large")?;
+            let gpu = GpuModel::load_pascal(m, self.device[0], self.ctx, margin)?;
+            return Ok(Runner::Gpu(Box::new(gpu)));
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
@@ -2641,7 +2666,47 @@ fn start() -> anyhow::Result<()> {
     run(cmd)
 }
 
+#[test]
+fn pascal_cli_admission() {
+    let args = ["rustingstrata", "generate", "--model", "model.gguf", "--prompt", "test", "--gpu", "--backend", "cuda"];
+    let check = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+        check_pascal_command(&cli.cmd.unwrap())
+    };
+    assert!(check(&["--chunk", "0", "--kv", "f16", "--mtp", "0"]).is_ok());
+    for extra in [
+        &["--chunk", "32"][..], &["--chunk", "dynamic"], &["--kv", "q8"], &["--mtp", "1"],
+        &["--device", "0,1"], &["--rpc", "worker:7890"], &["--image", "image.png"],
+        &["--lora", "adapter.gguf"], &["--prompt-cache", "cache.bin"],
+    ] {
+        assert!(check(extra).is_err(), "accepted {extra:?}");
+    }
+    let mut cmd = Cli::try_parse_from(args).unwrap().cmd.unwrap();
+    let Cmd::Generate { engine, .. } = &mut cmd else { unreachable!() };
+    engine.gpu = false;
+    assert!(engine.check_pascal_options().is_err());
+    engine.gpu = true;
+    engine.backend = None;
+    assert!(engine.check_pascal_options().is_err());
+    engine.backend = Some("vulkan".into());
+    assert!(engine.check_pascal_options().is_err());
+    engine.backend = Some("cuda".into());
+    engine.cpu_fallback = true;
+    assert!(check_pascal_command(&cmd).is_err());
+}
+
+fn check_pascal_command(cmd: &Cmd) -> anyhow::Result<()> {
+    let Cmd::Generate { engine, image, video, .. } = cmd else {
+        anyhow::bail!("experimental Pascal CUDA supports only text generation");
+    };
+    anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Pascal CUDA supports only text generation");
+    engine.check_pascal_options()
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
+    if rusting_strata::cuda::pascal_requested() {
+        check_pascal_command(&cmd)?;
+    }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -2758,10 +2823,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
-            engine.own_calib(&model);
+            let pascal = rusting_strata::cuda::pascal_requested();
+            if pascal {
+                engine.mtp = Some(0);
+            } else {
+                engine.own_calib(&model);
+            }
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            engine.ds_env()?;
+            if !pascal { engine.ds_env()?; }
             let g = engine.open_model(&model)?;
+            if pascal {
+                anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("qwen35"),
+                    "experimental Pascal CUDA requires a dense qwen35 model");
+                anyhow::ensure!(g.tensors.values().all(|t| matches!(t.ty, 0 | 42)),
+                    "experimental Pascal CUDA requires Q2_0 projections and F32 auxiliary weights");
+            }
             engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {

@@ -193,6 +193,8 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
 }
 
 pub trait Backend: Send {
+    fn experimental_pascal(&self) -> bool { false }
+
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
     /// The GPU's name as the driver reports it.

@@ -145,6 +145,7 @@ pub struct Gpu {
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
+    pascal: bool,
     /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
     dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
@@ -348,7 +349,6 @@ const GRAPHS_MAX: usize = 32;
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
-    #[cfg(test)]
     const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0 } }
 
     /// The window-selected candidates: `STRATA_GEMM_BK` (M2-T3 C3, a multiple of 8), `STRATA_GEMM_MIN_BLOCKS`
@@ -520,6 +520,34 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
     let src = source(k_mode, v_mode, gemm_tc);
     if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
+}
+
+pub fn pascal_requested() -> bool {
+    std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1")
+}
+
+fn pascal_device_policy(opt_in: bool, cc: (i32, i32), nvrtc: Option<(i32, i32)>) -> anyhow::Result<()> {
+    anyhow::ensure!(opt_in, "SM 6.1 CUDA requires STRATA_EXPERIMENTAL_PASCAL=1");
+    anyhow::ensure!(cc == (6, 1), "experimental Pascal CUDA requires sm_61, found sm_{}{}", cc.0, cc.1);
+    anyhow::ensure!(matches!(nvrtc, Some((12, _))), "experimental Pascal CUDA requires NVRTC 12.x");
+    Ok(())
+}
+
+fn pascal_fp16_kv(k: Option<&std::ffi::OsStr>, v: Option<&std::ffi::OsStr>, both: Option<&std::ffi::OsStr>, legacy_q8: bool) -> bool {
+    // Ordinary CUDA's parser maps unknown strings to FP16. The experimental profile requires an explicit valid mode.
+    use std::ffi::OsStr;
+    !legacy_q8 && [k, v].into_iter().flatten().all(|mode| mode == OsStr::new("f16"))
+        && both.is_none_or(|mode| mode == OsStr::new("f16") || mode == OsStr::new("f16-f16"))
+}
+
+pub(crate) const PASCAL_SHARED_LIMIT: usize = 48 * 1024;
+pub(crate) const PASCAL_HEADS: (usize, usize, usize) = (8, 2, 256);
+
+#[cfg(test)]
+mod pascal_tests;
+
+fn pascal_source() -> String {
+    device_source(0, 0, false, true)
 }
 
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
@@ -801,8 +829,33 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
     }).collect()
 }
 
+fn decode_launch_policy(pascal: bool, threshold: i32) -> (i32, bool, bool) {
+    let threshold = if pascal { i32::MAX } else { threshold };
+    (threshold, threshold != 0, threshold != i32::MAX)
+}
+
+fn check_pascal_launch(fun: &CudaFunction, name: &str, threads: u32, dynamic: usize) -> anyhow::Result<()> {
+    use sys::CUfunction_attribute as Attr;
+    let stat = fun.shared_size_bytes()? as usize;
+    let max_dynamic = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)? as usize;
+    let max_threads = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)? as u32;
+    anyhow::ensure!(stat + dynamic <= PASCAL_SHARED_LIMIT && dynamic <= max_dynamic && threads <= max_threads
+        && fun.occupancy_max_active_blocks_per_multiprocessor(threads, dynamic, None)? > 0,
+        "SM 6.1 kernel {name} exceeds launch limits ({threads} threads, {stat} + {dynamic} bytes shared)");
+    Ok(())
+}
+
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        Self::open(device, false)
+    }
+
+    pub(crate) fn new_pascal(device: usize) -> anyhow::Result<Gpu> {
+        anyhow::ensure!(pascal_requested(), "SM 6.1 CUDA requires STRATA_EXPERIMENTAL_PASCAL=1");
+        Self::open(device, true)
+    }
+
+    fn open(device: usize, pascal: bool) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
         if !unsafe { sys::is_culib_present() } {
@@ -812,20 +865,40 @@ impl Gpu {
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
-        if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
+        if pascal {
+            pascal_device_policy(pascal_requested(), (maj, min), nvrtc::version())?;
+            anyhow::ensure!(pascal_fp16_kv(
+                std::env::var_os("STRATA_KV_K").as_deref(),
+                std::env::var_os("STRATA_KV_V").as_deref(),
+                std::env::var_os("STRATA_KV").as_deref(),
+                std::env::var_os("STRATA_KV_Q8").is_some(),
+            ) && !llama_numerics(), "experimental Pascal CUDA requires FP16 KV and default activation numerics");
+            anyhow::ensure!(Tune::from_env() == Tune::def() && nvrtc::extra_opts().is_empty()
+                && ["STRATA_NO_DP4A", "STRATA_GEMM_TC", "STRATA_GEMV_BLOCK", "STRATA_GEMV_BLOCK_DENSE",
+                    "STRATA_RPW", "STRATA_RPW_DENSE"].iter().all(|key| std::env::var_os(key).is_none()),
+                "experimental Pascal CUDA requires default kernel settings");
+            let shared = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
+            anyhow::ensure!(shared as usize == PASCAL_SHARED_LIMIT, "unexpected SM 6.1 block shared memory: {shared} bytes");
+        } else if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
         }
         let int8_mma = maj >= 8;
-        let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
-            .unwrap_or(48 << 10).max(48 << 10) as u32;
+        let max_optin = if pascal { PASCAL_SHARED_LIMIT as u32 }
+            else { ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+                .unwrap_or(48 << 10).max(48 << 10) as u32 };
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
         let gemm_fma = gemm_fma();
         let name = ctx.name().unwrap_or_default();
         let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
         let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
-        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        if pascal {
+            crate::say!("experimental Pascal CUDA on device {device}: {name}, sm_61, FP16 KV, one token at a time");
+        } else {
+            crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        }
         let stream = ctx.new_stream()?;
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        let src = if pascal { pascal_source() }
+            else { device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma) };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
@@ -833,13 +906,19 @@ impl Gpu {
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
-        let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        let optin = if pascal { PASCAL_SHARED_LIMIT }
+            else { ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize };
         let mut fns = HashMap::new();
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
+            if pascal {
+                anyhow::ensure!(f.binary_version()? == 61, "{n}: expected a native SM 6.1 cubin");
+                fns.insert(n, f);
+                continue;
+            }
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
             // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
@@ -864,6 +943,12 @@ impl Gpu {
             }
             fns.insert(n, f);
         }
+        if pascal {
+            for (name, threads, shared) in [("kv_store", 256, 0), ("attn_decode_256", 256, 8192),
+                ("attn_merge", 256, 0), ("rms_norm_rope", nr_block(256), 0), ("hadamard", 512, 0)] {
+                check_pascal_launch(&fns[name], name, threads, shared)?;
+            }
+        }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
@@ -875,9 +960,16 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, pascal, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
+    }
+
+    pub(crate) fn check_pascal_projection(&self, cols: usize) -> anyhow::Result<()> {
+        let ty = GgmlType::Q2_0;
+        let (_, name) = Self::gemv_cols("gemv", ty, cols)?;
+        let (launch, _) = Self::gemv_cfg(ty, 1, cols, 1);
+        check_pascal_launch(self.f(&name), &name, launch.block_dim.0, launch.shared_mem_bytes as usize)
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -958,6 +1050,7 @@ impl Gpu {
     }
 
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.pascal, "GEMM is unsupported on SM 6.1 CUDA");
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()); }
@@ -1211,6 +1304,7 @@ impl Gpu {
     /// `gemvq`; with z = 2 also the matrix of `pair.2` rows at byte offset `pair.0` into the output at byte offset
     /// `pair.1` (token stride `pair.2`).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.pascal || nt == 1, "batched GEMV is unsupported on SM 6.1 CUDA");
         // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
@@ -1257,20 +1351,27 @@ impl Gpu {
     /// attn_decode_gq; attn_merge also writes `out` quantized into xq when not null.
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        if self.pascal {
+            anyhow::ensure!((nh, nkv, hd) == PASCAL_HEADS && nt == 1 && qg != 0
+                && ns1 == ATT_SPLITS_1 && xq == 0 && sel == 0 && sst == 0 && sink == 0
+                && win == 0 && kvt == 0 && scale.is_finite(),
+                "SM 6.1 CUDA supports only single-token gated dense attention");
+        }
+        let (gq_min, per_head, grouped) = decode_launch_policy(self.pascal, gq_min);
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if per_head { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
         let cp = self.kv_k_mode == 0 && self.kv_v_mode == 0 && (hd == 128 || (hd == 256 && self.int8_mma));
         let g4 = cp && g == 4 && hd == 128;
         let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
-        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if grouped { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(())
     }
@@ -1502,9 +1603,12 @@ impl DeviceTimer for CudaTimer {
 }
 
 impl Backend for Gpu {
+    fn experimental_pascal(&self) -> bool { self.pascal }
+
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        anyhow::ensure!(!self.pascal, "shared CUDA sessions are unsupported on SM 6.1");
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
@@ -1519,6 +1623,7 @@ impl Backend for Gpu {
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
+            pascal: false,
             dp4a_gemm: self.dp4a_gemm,
             q8,
             prefill_input: Default::default(),
@@ -1801,6 +1906,7 @@ impl Backend for Gpu {
 
     /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.pascal { return f(); }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
@@ -1926,6 +2032,7 @@ impl Backend for Gpu {
     fn host_buf(&self, bytes: usize) -> anyhow::Result<Option<Buf>> { Ok(Some(self.host_mailbox(bytes.div_ceil(4))?.0)) }
 
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+        anyhow::ensure!(!self.pascal, "host mailboxes are unsupported on SM 6.1 CUDA");
         let n = words.max(1);
         let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
         let mut mem = unsafe { self.ctx.alloc_pinned_with_flags::<u32>(n, flags)? };
@@ -2387,6 +2494,7 @@ impl Backend for Gpu {
     }
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.pascal, "batched attention is unsupported on SM 6.1 CUDA");
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
@@ -2402,6 +2510,7 @@ impl Backend for Gpu {
 
     fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.pascal, "gather attention is unsupported on SM 6.1 CUDA");
         anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode),
                         "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
         anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
@@ -2584,6 +2693,8 @@ impl Backend for Gpu {
     fn kv_words_v(&self, n: usize, hd: usize) -> usize { kv_mode_words(self.kv_v_mode, n, hd) }
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.pascal || (t, n, hd) == (1, 512, 256),
+            "SM 6.1 CUDA requires one FP16 KV row with two heads of width 256");
         // q8/q4: each warp quantizes one 32-value block of one row.
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
         if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
@@ -2650,7 +2761,7 @@ impl Backend for Gpu {
     }
 
     // gemvq runs more than 4 rows 4 at a time; each row's sums are the same either way.
-    fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
+    fn verify_rows(&self) -> usize { if self.pascal { 1 } else { crate::cpu_worker::TMAX } }
     fn host_share(&self) -> bool { true }
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {

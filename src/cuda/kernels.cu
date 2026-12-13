@@ -1,6 +1,13 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
 
+// A pre-Volta build is only used by the fixed SM 6.1 decode profile.
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if __CUDA_ARCH__ != 610 || !MMA_FMA || GEMM_TC || K_MODE || V_MODE
+#error Unsupported pre-Volta CUDA source profile
+#endif
+#endif
+
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -1609,7 +1616,7 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
+#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
 // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
@@ -1622,7 +1629,7 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
-#if !STRATA_HIP
+#if !STRATA_HIP && __CUDA_ARCH__ != 610
 __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
     u32 r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -2079,7 +2086,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #if STRATA_HIP
 #define GEMMI_DP4A 1
 #else
-#define GEMMI_DP4A MMA_FMA
+#define GEMMI_DP4A (MMA_FMA && __CUDA_ARCH__ != 610)
 #endif
 // The 8-bit WMMA (compat.h): ~3 cycles a 16x16x16 tile against the f16 form's 16, but it accumulates int32, so a
 // weight scale needs its own fold. It runs where the card has the intrinsic and STRATA_HIP_WMMA is on.
@@ -4353,12 +4360,16 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
         int m = 0;
         for (int j = 0; j < k; j++) m |= slots[j] < 0;
         if (m) {
+#if !STRATA_HIP && __CUDA_ARCH__ == 610
+            __trap();  // SM 6.1 does not admit CPU mailbox users.
+#else
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
                 __nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
+#endif
         }
         miss = m;
     }
@@ -7469,12 +7480,16 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         int m = 0;
         if (mb) for (int j = 0; j < k; j++) m |= slots[j] < 0;
         if (m) {
+#if !STRATA_HIP && __CUDA_ARCH__ == 610
+            __trap();  // SM 6.1 does not admit CPU mailbox users.
+#else
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
                 __nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
+#endif
         }
         miss = m;
     }
@@ -7975,7 +7990,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
                     }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && __CUDA_ARCH__ != 610
         if (!skip) {
             const u16* qr0 = qs + (warp * 16 + g) * PQ;
             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
@@ -8940,10 +8955,14 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
     }
 }
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
+#if !STRATA_HIP && __CUDA_ARCH__ == 610
+    __trap();  // SM 6.1 does not admit CPU mailbox users.
+#else
     unsigned int s = seq[0], spins = 0;
     while (((volatile const unsigned int*)mb)[16] != s) {
         __nanosleep(64);
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
+#endif
 }

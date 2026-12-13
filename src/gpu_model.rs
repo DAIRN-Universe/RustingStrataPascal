@@ -79,6 +79,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 
 mod arena;
 mod host_share;
+mod pascal;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
@@ -1002,6 +1003,11 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
 }
 
 impl<'a> GpuModel<'a> {
+    /// Explicit SM 6.1 opt-in for resident single-token CUDA execution.
+    pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, vram_margin: usize) -> anyhow::Result<Self> {
+        pascal::load(m, device, ctx, vram_margin)
+    }
+
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
         Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None)
@@ -1043,6 +1049,7 @@ impl<'a> GpuModel<'a> {
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
             return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
         }
+        ensure!(!gpus.iter().any(|g| g.experimental_pascal()), "GPU splits are unsupported on SM 6.1 CUDA");
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
         let share = split.map_or_else(|| free.clone(), <[f64]>::to_vec);
@@ -1095,6 +1102,11 @@ impl<'a> GpuModel<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
+        if gpu.experimental_pascal() {
+            ensure!(chunk == 0 && k == 0 && ns == 1 && range == (0..m.cfg.n_layer) && auto.is_none() && !snap,
+                "SM 6.1 CUDA requires a complete resident model with a single slot and no batching or drafts");
+            pascal::check_model(m, ctx)?;
+        }
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
@@ -1103,7 +1115,7 @@ impl<'a> GpuModel<'a> {
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
         // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
-        let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
+        let floor_on = (gpu.experimental_pascal() || crate::backend::margin_floor()) && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
         if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
             && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
@@ -1978,7 +1990,7 @@ impl<'a> GpuModel<'a> {
 
     fn verify_gemm(&self, nt: usize) -> bool {
         // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
-        if self.serial_decode_only() { return false; }
+        if self.gpu.experimental_pascal() || self.serial_decode_only() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }
@@ -2405,6 +2417,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        ensure!(!self.gpu.experimental_pascal(), "slot batching is unsupported on SM 6.1 CUDA");
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2821,6 +2834,11 @@ impl<'a> GpuModel<'a> {
 
     /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
     fn put_embed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        if self.gpu.experimental_pascal() {
+            ensure!(self.rpc.is_empty(), "RPC execution is unsupported on SM 6.1 CUDA");
+            ensure!(tokens.len() == 1 && (tokens[0] as usize) < self.m.cfg.n_vocab,
+                "SM 6.1 CUDA requires one token from the model vocabulary");
+        }
         let hc = self.m.cfg.hc_n.max(1);
         let mut emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect();
         for r in &mut self.rpc { r.step(self.pos, tokens.len(), &mut emb)?; }
@@ -3178,6 +3196,7 @@ impl<'a> GpuModel<'a> {
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
     pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        ensure!(!self.gpu.experimental_pascal(), "prompt caching is unsupported on SM 6.1 CUDA");
         if self.tail().drafts_off.is_some() { return Ok(()) }
         if !self.saved_ids.is_empty()
             && path.exists()
@@ -3222,6 +3241,7 @@ impl<'a> GpuModel<'a> {
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        ensure!(!self.gpu.experimental_pascal(), "prompt caching is unsupported on SM 6.1 CUDA");
         if self.parked.is_empty() { return Ok(()) }
         self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
     }
@@ -3271,6 +3291,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(!self.gpu.experimental_pascal(), "prompt caching is unsupported on SM 6.1 CUDA");
         ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
         ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
         ensure!(!path.is_dir(), "{}: is a directory", path.display());
@@ -3645,6 +3666,10 @@ impl<'a> GpuModel<'a> {
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
+        if self.gpu.experimental_pascal() {
+            ensure!(nt == 1 && self.pos < self.ctx && self.cur == 0 && !self.mrope && self.rope_offset == 0,
+                "SM 6.1 CUDA requires one text token and one resident KV slot");
+        }
         let gq = gq_min(self.pos, nt);
         if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
