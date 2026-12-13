@@ -264,6 +264,12 @@ struct Engine {
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
+    /// Experimental Pascal dense layer streaming: keep only the first N layers resident in VRAM.
+    #[arg(long)]
+    pascal_resident_layers: Option<usize>,
+    /// Allow PTQ1_0 weights through GPU unpack to Q2_0 on experimental Pascal CUDA.
+    #[arg(long)]
+    pascal_ptq_unpack: bool,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -652,13 +658,14 @@ impl Engine {
             defer_preload,
         })?;
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        if !experimental_pascal() && self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
             self.mtp_auto = true;
         }
+        check_pascal_arch(&g)?;
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
@@ -873,6 +880,25 @@ impl Engine {
         Ok(())
     }
 
+    fn check_pascal_options(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gpu && self.backend.as_deref() == Some("cuda") && self.device.len() == 1
+            && self.parallel <= 1 && self.split.is_none() && !self.cpu_fallback,
+            "experimental Pascal requires --gpu --backend cuda and one device/slot");
+        anyhow::ensure!(!matches!(self.chunk, Some(ChunkArg::Dynamic)),
+            "experimental Pascal requires a fixed --chunk, not dynamic");
+        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        anyhow::ensure!(k == "f16" && v == "f16" && !self.llama_numerics,
+            "experimental Pascal requires FP16 K/V and default activation numerics");
+        anyhow::ensure!(self.aux_model_path().is_none() && self.mtp.unwrap_or(0) == 0
+            && !self.ngram_config()?.is_enabled() && self.lookup_cache_static.is_none() && self.lookup_cache_dynamic.is_none()
+            && self.prompt_cache.is_none() && self.aux.is_empty() && self.lora.is_empty(),
+            "experimental Pascal does not support drafts, prompt/lookup caches or adapters");
+        anyhow::ensure!(!self.prefill_cpu && self.cpu_frac.is_none() && self.host_share == 0
+            && !self.no_fused && self.tail_skip == 0 && self.short.is_none(),
+            "experimental Pascal does not support expert offload or a custom prefill threshold");
+        Ok(())
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -883,6 +909,20 @@ impl Engine {
                 say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, room >> 20);
                 self.cache_ram = (room >> 20) as usize;
             }
+        }
+        if experimental_pascal() {
+            self.check_pascal_options()?;
+            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            let margin = vram_margins(&self.vram_margin, &self.device)?[0]
+                .checked_mul(1 << 20).context("Pascal VRAM margin exceeds the byte range")?;
+            let chunk = match self.chunk {
+                None => 32,
+                Some(ChunkArg::Fixed(n)) => n,
+                Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Pascal requires a fixed --chunk, not dynamic"),
+            };
+            let g = GpuModel::load_pascal_with_ptq_unpack(m, self.device[0], self.ctx, chunk, margin, self.pascal_resident_layers, self.ram_cap(), self.pascal_ptq_unpack)?;
+            say!("Pascal model status Compatible (ctx {}, chunk {chunk}, FP16 KV, one slot)", self.ctx);
+            return Ok(Runner::Gpu(Box::new(g)));
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
@@ -2574,7 +2614,63 @@ fn start() -> anyhow::Result<()> {
     run(cmd)
 }
 
+fn experimental_pascal() -> bool {
+    std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1")
+}
+
+fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
+    if experimental_pascal() {
+        let arch = g.get("general.architecture")?.as_str().unwrap_or_default();
+        let experts = g.meta.get(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+        anyhow::ensure!(!arch.ends_with("moe") && experts == 0
+            && !rusting_strata::config::OWN_ARCHS.contains(&arch),
+            "Unsupported Pascal architecture '{arch}': experimental CUDA supports dense text models without MoE");
+    }
+    Ok(())
+}
+
+/// The experimental Pascal command gate also allows metadata-only `info`.
+fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Generate { engine, image, video, .. } | Cmd::Chat { engine, image, video, .. } => {
+            anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Pascal requires a text prompt");
+            engine.check_pascal_options()?;
+        }
+        Cmd::Score { engine, .. } => engine.check_pascal_options()?,
+        Cmd::Serve { engine, host, router, default_model, .. } => {
+            anyhow::ensure!(router.is_none() && default_model.is_none(),
+                "experimental Pascal does not support --router");
+            anyhow::ensure!(host.parallel <= 1, "experimental Pascal requires --gpu --backend cuda and one device/slot");
+            engine.check_pascal_options()?;
+        }
+        Cmd::Interface { .. } | Cmd::Info { .. } => {}
+        _ => anyhow::bail!("experimental Pascal mode allows only generate, score, chat, serve, interface, and info"),
+    }
+    Ok(())
+}
+
+/// Reject Pascal-only experimental CLI flags unless `STRATA_EXPERIMENTAL_PASCAL=1` is active.
+fn check_non_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    let engine = match cmd {
+        Cmd::Generate { engine, .. }
+        | Cmd::Score { engine, .. }
+        | Cmd::Chat { engine, .. }
+        | Cmd::Serve { engine, .. }
+        | Cmd::Bench { engine, .. }
+        | Cmd::Perplexity { engine, .. } => Some(engine),
+        _ => None,
+    };
+    if let Some(engine) = engine {
+        anyhow::ensure!(engine.pascal_resident_layers.is_none(),
+            "--pascal-resident-layers requires STRATA_EXPERIMENTAL_PASCAL=1");
+        anyhow::ensure!(!engine.pascal_ptq_unpack,
+            "--pascal-ptq-unpack requires STRATA_EXPERIMENTAL_PASCAL=1");
+    }
+    Ok(())
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
+    if experimental_pascal() { check_pascal_cmd(&cmd)?; } else { check_non_pascal_cmd(&cmd)?; }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -2592,6 +2688,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
+            check_pascal_arch(&g)?;
             println!("{:#?}", ModelConfig::from_gguf(&g)?);
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
@@ -3072,6 +3169,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if !models.iter().any(|x| x.1 == p) { models.push(m); }
             }
             let mut args = interface_args(&mut std::io::stdin().lock(), models, rusting_strata::cuda::device_uuids().len())?;
+            if experimental_pascal() && args.iter().any(|a| a == "--gpu") && !args.iter().any(|a| a == "--backend") {
+                args.extend(["--backend".into(), "cuda".into()]);
+            }
             if let Ok(p) = std::path::Path::new(&args[2]).canonicalize() {
                 let keep: Vec<_> = std::iter::once(&p).chain(old.iter().filter(|&o| *o != p)).take(10).map(|p| p.to_string_lossy()).collect();
                 let _ = std::fs::create_dir_all(hist.parent().unwrap()).and_then(|_| std::fs::write(&hist, keep.join("\n") + "\n"));
@@ -7176,6 +7276,60 @@ mod flag_tests {
         let split = <T as clap::Parser>::parse_from(["t", "--device", "0,1", "--split", "30,70"]).e;
         assert!(split.with(&serde_json::json!({"device": "0,1,2"})).is_err());
         assert_eq!(split.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
+    }
+
+    fn pascal_gate(args: &[&str]) -> anyhow::Result<()> {
+        let argv: Vec<&str> = ["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"]
+            .into_iter().chain(args.iter().copied()).collect();
+        let cli = <super::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+        super::check_pascal_cmd(&cli.cmd.unwrap())
+    }
+
+    #[test]
+    fn rs05_u2_pascal_gate_rejects_dynamic_chunk() {
+        pascal_gate(&["--chunk", "32"]).unwrap();
+        let e = pascal_gate(&["--chunk", "dynamic"]).unwrap_err().to_string();
+        assert!(e.contains("fixed --chunk"), "{e}");
+    }
+
+    #[test]
+    fn rs05_u2_pascal_gate_rejects_video_and_image() {
+        let e = pascal_gate(&["--chunk", "32", "--video", "clip.mp4"]).unwrap_err().to_string();
+        assert!(e.contains("text prompt"), "{e}");
+        let e = pascal_gate(&["--chunk", "32", "--image", "a.png"]).unwrap_err().to_string();
+        assert!(e.contains("text prompt"), "{e}");
+    }
+
+    #[test]
+    fn rs06_a_pascal_gate_allows_generate_chat_score_serve_and_blocks_bench() {
+        for argv in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.json", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "serve", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"],
+        ] {
+            let cmd = <super::Cli as clap::Parser>::try_parse_from(argv).unwrap().cmd.unwrap();
+            super::check_pascal_cmd(&cmd).unwrap();
+        }
+        let bench = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf"]).unwrap().cmd.unwrap();
+        assert!(super::check_pascal_cmd(&bench).is_err());
+    }
+
+    #[test]
+    fn rs07_pascal_flags_require_experimental_env() {
+        for argv in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--pascal-ptq-unpack"],
+        ] {
+            let cmd = <super::Cli as clap::Parser>::try_parse_from(argv).unwrap().cmd.unwrap();
+            assert!(super::check_non_pascal_cmd(&cmd).is_err());
+        }
+        let valid = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi",
+            "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0",
+            "--pascal-resident-layers", "18", "--pascal-ptq-unpack",
+        ]).unwrap().cmd.unwrap();
+        super::check_pascal_cmd(&valid).unwrap();
     }
 
     #[test]

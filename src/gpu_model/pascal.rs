@@ -1,0 +1,778 @@
+use super::{GpuModel, LayerKind, Mixer, Model};
+use anyhow::{Context, ensure};
+use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_model_attention, check_pascal_q2_width, pascal_decode_partials};
+use crate::quant::GgmlType;
+
+/// Driver failures that leave the CUDA context unusable for further inference.
+pub(super) fn cuda_context_lost(error: &anyhow::Error) -> bool {
+    use cudarc::driver::{result::DriverError, sys::CUresult::*};
+    error.chain().filter_map(|cause| cause.downcast_ref::<DriverError>()).any(|error| {
+        matches!(error.0, CUDA_ERROR_ECC_UNCORRECTABLE | CUDA_ERROR_ILLEGAL_ADDRESS |
+            CUDA_ERROR_LAUNCH_TIMEOUT | CUDA_ERROR_CONTEXT_IS_DESTROYED | CUDA_ERROR_ASSERT |
+            CUDA_ERROR_HARDWARE_STACK_ERROR | CUDA_ERROR_ILLEGAL_INSTRUCTION |
+            CUDA_ERROR_MISALIGNED_ADDRESS | CUDA_ERROR_INVALID_ADDRESS_SPACE |
+            CUDA_ERROR_INVALID_PC | CUDA_ERROR_LAUNCH_FAILED | CUDA_ERROR_NVLINK_UNCORRECTABLE)
+    })
+}
+
+/// Check the complete model path before opening CUDA or allocating model buffers.
+#[cfg(test)]
+pub(super) fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<usize> {
+    check_model_profile(m, ctx, chunk, false, false)
+}
+
+pub(super) fn check_model_profile(m: &Model<'_>, ctx: usize, chunk: usize, validate: bool, allow_ptq: bool) -> anyhow::Result<usize> {
+    ensure!((4..=PASCAL_MAX_CONTEXT).contains(&ctx)
+        && (4..=PASCAL_MAX_CHUNK.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
+        "experimental Pascal CUDA requires context in 4..={PASCAL_MAX_CONTEXT} and a chunk divisible by 4 in 4..=min({PASCAL_MAX_CHUNK}, context)");
+    let c = &m.cfg;
+    let g = m.w.g;
+    ensure!(!c.is_moe() && c.n_expert_used == 0 && c.n_ff_exp == 0 && c.n_ff_shexp == 0,
+        "MoE is unsupported on experimental Pascal CUDA");
+    ensure!(c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
+        && c.idx_top_k == 0 && !c.attn_sinks && c.n_swa == 0 && !c.swa.iter().any(|&s| s)
+        && c.n_nextn == 0 && c.eagle3.is_none() && c.dflash.is_none() && m.draft_model.is_none() && m.loras.is_empty()
+        && m.w.aux_g.is_none() && m.w.built.is_empty(),
+        "experimental Pascal CUDA does not support attention extensions, adapters or drafts");
+    check_pascal_model_attention(c.n_head, c.n_head_kv, c.head_dim, validate)?;
+    if let Some(value_dim) = g.meta.get(&format!("{}.attention.value_length", c.arch)) {
+        ensure!(value_dim.as_u64() == Some(c.head_dim as u64),
+            "experimental Pascal CUDA requires equal key and value head widths");
+    }
+    ensure!(c.q_gate && c.rope_layer.iter().all(|&r| r) && c.n_rot > 0
+        && c.n_rot <= c.head_dim && c.n_rot.is_multiple_of(2)
+        && c.rope_base.is_finite() && c.rope_base > 0.0,
+        "experimental Pascal CUDA requires gated attention and valid text RoPE on every attention layer");
+    ensure!(!g.moe.prefill_cpu && g.moe.cpu_frac.is_none() && g.moe.host_share == 0
+        && !g.moe.no_fused && !c.phys_layer.iter().copied().any(crate::host_attn::on_host)
+        && std::env::var_os("STRATA_SPEC_SNAP").is_none()
+        && ["STRATA_KV_GROW_MOE", "STRATA_KV_WINDOW"].into_iter()
+            .all(|key| !std::env::var_os(key).is_some_and(|v| v != "0")),
+        "experimental Pascal CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
+
+    check_dense_model(m, validate)?;
+    check_dense_inventory(m, allow_ptq)
+}
+
+fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<()> {
+    let c = &m.cfg;
+    let g = m.w.g;
+    ensure!(c.layers.len() == c.n_layer && c.layers.contains(&LayerKind::Attn)
+        && c.phys_layer.iter().copied().eq(0..c.n_layer),
+        "experimental Pascal CUDA requires a non-looped dense model with attention layers");
+    ensure!(c.eps.is_finite() && c.eps > 0.0, "invalid Pascal RMSNorm epsilon");
+
+    let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
+    let default_ssm = ssm == (16, 16, 128, 2048, 4);
+    let validated_ssm = validate
+        && c.ssm_n_group > 0
+        && c.ssm_dt_rank > 0
+        && c.ssm_dt_rank <= u16::MAX as usize
+        && c.ssm_dt_rank.is_multiple_of(c.ssm_n_group)
+        && c.ssm_d_state == 128
+        && c.ssm_d_inner == c.ssm_dt_rank.checked_mul(c.ssm_d_state).unwrap_or(0)
+        && c.ssm_conv == 4;
+    ensure!(((default_ssm || validated_ssm) && !c.k_interleave)
+        || (ssm == (0, 0, 0, 0, 0) && !c.layers.contains(&LayerKind::Delta)),
+        "unvalidated Pascal DeltaNet geometry or convolution");
+    let version = g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64());
+    let separate_head = g.tensors.contains_key("output.weight");
+    let had = c.hadamard.as_ref().context("Pascal dense execution requires prism.hadamard metadata")?;
+    ensure!(had.dense
+        && ((version == Some(2) && had.block == 512 && !separate_head)
+            || (validate && matches!(version, Some(1 | 2)) && (2..=4096).contains(&had.block)))
+        && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
+        "unvalidated Pascal dense Hadamard layout or output head");
+    // Upstream GpuModel uses a 3-slot Hadamard table [n_embd, n_ff, wide] for dense rotated inputs.
+    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter()
+        .filter(|&w| w != 0 && w != c.n_embd).collect();
+    ensure!(wide.iter().all(|&w| w == wide[0]),
+        "Pascal dense Hadamard supports at most one non-n_embd attention/ssm_out width");
+    let mut widths = vec![c.n_embd, c.n_ff];
+    if let Some(&w) = wide.first() { widths.push(w); }
+    widths.sort_unstable();
+    widths.dedup();
+    for width in widths {
+        ensure!(width > 0 && width.is_multiple_of(GgmlType::Q2_0.block_elems()),
+            "Pascal dense projection width {width} must be aligned to Q2_0 blocks");
+        ensure!(width.is_multiple_of(had.block),
+            "Pascal dense projection width {width} must be a multiple of Hadamard block {}", had.block);
+        check_pascal_q2_width(width)?;
+    }
+    ensure!(c.n_vocab > 0 && c.n_vocab <= i32::MAX as usize / PASCAL_MAX_CHUNK,
+        "Pascal vocabulary exceeds the CUDA logits buffer indexing range");
+
+    Ok(())
+}
+
+pub(super) fn check_streaming(m: &Model<'_>, resident: usize) -> anyhow::Result<()> {
+    ensure!(resident <= m.cfg.n_layer, "Pascal resident layer count {resident} exceeds {}", m.cfg.n_layer);
+    Ok(())
+}
+
+pub(super) struct Budget {
+    pub(super) resident_weights: usize,
+    pub(super) lm_head: usize,
+    pub(super) staging: usize,
+    pub(super) compressed_staging: usize,
+    pub(super) packed_host: usize,
+    pub(super) mapped_host: usize,
+    pub(super) host_scratch: usize,
+    pub(super) kv: usize,
+    pub(super) recurrent: usize,
+    pub(super) scratch: usize,
+    pub(super) margin: usize,
+}
+
+impl Budget {
+    pub(super) fn host_bytes(&self) -> anyhow::Result<usize> {
+        [self.packed_host, crate::cuda::PASCAL_PINNED_BYTES, self.host_scratch, self.recurrent, self.recurrent]
+            .into_iter().try_fold(0usize, |n, bytes|
+                n.checked_add(bytes).context("Pascal host budget exceeds the byte range"))
+    }
+
+    pub(super) fn runtime_reserve(&self) -> anyhow::Result<usize> {
+        self.margin.checked_add(self.recurrent)
+            .and_then(|n| n.checked_add(crate::cuda::PASCAL_RUNTIME_BYTES))
+            .context("Pascal runtime reserve exceeds the byte range")
+    }
+
+    pub(super) fn required(&self) -> anyhow::Result<usize> {
+        [self.resident_weights, self.lm_head, self.staging, self.compressed_staging, self.kv, self.recurrent, self.scratch]
+            .into_iter().try_fold(self.runtime_reserve()?, |n, bytes|
+                n.checked_add(bytes).context("Pascal VRAM budget exceeds the byte range"))
+    }
+
+    pub(super) fn log(&self, free: usize, total: usize) {
+        crate::say!(
+            "Pascal budget (bytes): resident weights/norm {}, LM head {}, compute staging {}, compressed staging {}, KV {}, recurrent {} + {} saved, model scratch {}, CUDA runtime reserve {}, margin {}; free {} / {} after CUDA init",
+            self.resident_weights, self.lm_head, self.staging, self.compressed_staging, self.kv, self.recurrent, self.recurrent,
+            self.scratch, crate::cuda::PASCAL_RUNTIME_BYTES, self.margin, free, total);
+        crate::say!(
+            "Pascal host budget (bytes): packed weights {}, CUDA pinned ring {}, activation I/O {}, system-state reserve 2 x {}, file-backed GGUF {}; excludes allocator and tokenizer overhead",
+            self.packed_host, crate::cuda::PASCAL_PINNED_BYTES, self.host_scratch, self.recurrent, self.mapped_host);
+    }
+}
+
+pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, resident: usize, margin: usize, allow_ptq: bool) -> anyhow::Result<Budget> {
+    use super::{stream_layer_layout, weight_layout};
+    let c = &m.cfg;
+    let (embedding_src, embedding) = weight_layout(m.w.get("token_embd.weight")?, allow_ptq)?;
+    let separate_head = m.w.g.tensors.contains_key("output.weight");
+    let (head_src, head) = if separate_head {
+        weight_layout(m.w.get("output.weight")?, allow_ptq)?
+    } else {
+        (embedding_src, embedding)
+    };
+    let (_, norm) = weight_layout(m.w.get("output_norm.weight")?, allow_ptq)?;
+    let mut resident_weights = norm.bytes;
+    let mut compressed_staging = 0;
+    let mut track_ptq = |source: super::WeightLayout| {
+        if source.ty == GgmlType::PTQ1_0 {
+            compressed_staging = compressed_staging.max(source.bytes);
+        }
+    };
+    track_ptq(embedding_src);
+    track_ptq(head_src);
+    if separate_head && embedding_src.ty == GgmlType::PTQ1_0 {
+        resident_weights = resident_weights.checked_add(embedding.bytes).context("Pascal embedding budget overflow")?;
+    }
+    let (mut staging, mut packed_host) = (0, 0usize);
+    for il in 0..c.n_layer {
+        let (specs, source_bytes, compute_bytes) = stream_layer_layout(m, il, allow_ptq)?;
+        for spec in specs {
+            track_ptq(spec.source);
+            if il < resident {
+                resident_weights = resident_weights.checked_add(spec.compute.bytes)
+                    .context("Pascal resident weight budget overflow")?;
+            }
+        }
+        if il >= resident {
+            packed_host = packed_host.checked_add(source_bytes).context("Pascal host weight budget overflow")?;
+            staging = staging.max(compute_bytes);
+        }
+    }
+    let ke = c.n_expert_used.max(1);
+    let tmax = crate::cpu_worker::TMAX;
+    let decode_bytes: usize = super::decode_sizes(c, ke).into_iter()
+        .map(|(_, width)| (size_of::<f32>() * width * tmax).max(1)).sum();
+    let extra_w = [c.n_head * c.head_dim, c.ssm_d_inner]
+        .into_iter().find(|&w| w != 0 && w != c.n_embd).unwrap_or(c.n_embd);
+    let sign_elements = c.n_embd + c.n_ff + extra_w;
+    let perm_elements = c.hadamard.as_ref().unwrap()
+        .ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank).map_or(0, |p| p.len());
+    let scratch = decode_bytes + 4 * (tmax * (c.n_embd + c.n_vocab + 2 * ke + 5)
+        + sign_elements + perm_elements + 8) + super::prefill::Scratch::bytes_for(m, chunk);
+    let embedding_row = if embedding_src.ty == GgmlType::PTQ1_0 {
+        c.n_embd.checked_mul(size_of::<f32>()).context("Pascal embedding scratch overflow")?
+    } else { 0 };
+    let scratch = scratch.checked_add(embedding_row).context("Pascal scratch budget overflow")?;
+    Ok(Budget {
+        resident_weights, lm_head: head.bytes, staging, compressed_staging, packed_host, mapped_host: m.w.g.mapped_len(),
+        host_scratch: 4 * (chunk * c.n_embd + c.n_vocab + c.n_embd + c.n_ff),
+        kv: kv_bytes(m, ctx), recurrent: recurrent_bytes(m), scratch, margin,
+    })
+}
+
+/// FP16 K/V cache bytes required by the attention layers for `ctx` tokens.
+pub(super) fn kv_bytes(m: &Model<'_>, ctx: usize) -> usize {
+    let attn_layers = m.cfg.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
+    attn_layers.saturating_mul(2 * m.cfg.n_head_kv * m.cfg.head_dim * std::mem::size_of::<u16>() * ctx)
+}
+
+/// Check the decode slab before its addresses are passed to the CUDA ABI.
+pub(super) fn check_decode_buffers(model: &GpuModel<'_>) -> anyhow::Result<()> {
+    let c = &model.m.cfg;
+    let partials = pascal_decode_partials(c.n_head, c.n_head_kv, c.head_dim)? as usize;
+    let (q, kv) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    for (name, elements) in [
+        ("q", q), ("qg", 2 * q), ("att", q), ("attp", partials),
+        ("kraw", kv), ("k", kv), ("v", kv),
+    ] {
+        ensure!(model.bufs.get(name).is_some_and(|buf| buf.len() >= elements * size_of::<f32>()),
+            "Pascal decode scratch buffer {name} is too small for {elements} elements");
+    }
+    ensure!(model.step_buf.len() >= 2 * size_of::<i32>(), "Pascal decode requires a two-int step buffer");
+    Ok(())
+}
+
+/// Verify that free VRAM stays at or above `required_free` bytes.
+pub(super) fn check_vram_budget(free: usize, total: usize, required_free: usize, ctx: usize, phase: &str) -> anyhow::Result<()> {
+    ensure!(free >= required_free,
+        "Pascal VRAM budget exceeded ({phase}, ctx {ctx}): {} MiB free < {} MiB required (total {} MiB)",
+        free >> 20, required_free >> 20, total >> 20);
+    Ok(())
+}
+
+fn check_kv_end(pos: usize, tokens: usize, ctx: usize, dropped: usize) -> anyhow::Result<usize> {
+    let end = pos.checked_add(tokens).context("Pascal KV position overflow")?;
+    ensure!(tokens > 0 && end <= ctx && dropped == 0,
+        "Pascal requires a nonempty, linear KV range within the context");
+    Ok(end)
+}
+
+/// Validate the whole range before the first layer can write K/V or update recurrent state.
+pub(super) fn check_kv(model: &GpuModel<'_>, tokens: usize) -> anyhow::Result<()> {
+    let dropped = model.kv_drop.get(model.cur).copied().unwrap_or(0);
+    let end = check_kv_end(model.pos, tokens, model.ctx, dropped)?;
+    let bytes = end * model.m.cfg.n_head_kv * model.m.cfg.head_dim * std::mem::size_of::<u16>();
+    for layer in &model.layers {
+        if let Mixer::Attn { kc, vc, .. } = &layer.mixer {
+            ensure!(kc[model.cur].len() >= bytes && vc[model.cur].len() >= bytes,
+                "Pascal KV allocation too small for positions {}..{end}", model.pos);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn recurrent_bytes(m: &Model<'_>) -> usize {
+    let c = &m.cfg;
+    let layers = c.layers.iter().filter(|&&k| k == LayerKind::Delta).count();
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    let fifo = c.ssm_conv.saturating_sub(1) * channels;
+    let state = c.ssm_d_inner * c.ssm_d_state;
+    layers.saturating_mul((fifo + state) * std::mem::size_of::<f32>())
+}
+
+/// Match each tensor consumed by the dense forward so unsupported weights are refused up front.
+fn check_dense_inventory(m: &Model<'_>, allow_ptq: bool) -> anyhow::Result<usize> {
+    let g = m.w.g;
+    let c = &m.cfg;
+    let (hd, embed, ff) = (c.head_dim as u64, c.n_embd as u64, c.n_ff as u64);
+    let (q, kv) = (c.n_head as u64 * hd, c.n_head_kv as u64 * hd);
+    let (inner, nk, nv, state) = (c.ssm_d_inner as u64, c.ssm_n_group as u64, c.ssm_dt_rank as u64, c.ssm_d_state as u64);
+    let channels = inner + 2 * nk * state;
+    let mut consumed = 0;
+    let mut bytes = 0usize;
+    let mut check = |name: &str, ty: GgmlType, dims: &[u64]| -> anyhow::Result<()> {
+        let t = g.tensors.get(name).with_context(|| format!("missing Pascal tensor {name}"))?;
+        let source_ty = GgmlType::from_u32(t.ty)?;
+        ensure!(allow_ptq || source_ty != GgmlType::PTQ1_0,
+            "Pascal tensor {name}: PTQ1_0 requires --pascal-ptq-unpack");
+        ensure!((source_ty == ty || (allow_ptq && ty == GgmlType::Q2_0 && source_ty == GgmlType::PTQ1_0))
+            && t.dims == dims && t.file == 0,
+            "Pascal tensor {name}: expected {}, dimensions {dims:?}, file 0", ty.name());
+        let (source, compute) = super::weight_layout(m.w.get(name)?, allow_ptq)
+            .with_context(|| format!("Pascal tensor {name}"))?;
+        ensure!(compute.ty == ty, "Pascal tensor {name}: invalid compute type {}", compute.ty.name());
+        bytes = bytes.checked_add(source.bytes).context("Pascal weight byte count overflow")?;
+        consumed += 1;
+        Ok(())
+    };
+    use GgmlType::{F32, Q2_0};
+    check("token_embd.weight", Q2_0, &[embed, c.n_vocab as u64])?;
+    check("output_norm.weight", F32, &[embed])?;
+    if g.tensors.contains_key("output.weight") {
+        check("output.weight", Q2_0, &[embed, c.n_vocab as u64])?;
+    }
+    for (il, kind) in c.layers.iter().enumerate() {
+        let mut layer = |name, ty, dims: &[u64]| check(&format!("blk.{il}.{name}"), ty, dims);
+        for (name, dims) in [
+            ("ffn_gate.weight", [embed, ff]), ("ffn_up.weight", [embed, ff]),
+            ("ffn_down.weight", [ff, embed]),
+        ] { layer(name, Q2_0, &dims)?; }
+        for name in ["attn_norm.weight", "post_attention_norm.weight"] { layer(name, F32, &[embed])?; }
+        match kind {
+            LayerKind::Attn => {
+                layer("attn_q.weight", Q2_0, &[embed, 2 * q])?;
+                for name in ["attn_k.weight", "attn_v.weight"] { layer(name, Q2_0, &[embed, kv])?; }
+                layer("attn_output.weight", Q2_0, &[q, embed])?;
+                for name in ["attn_q_norm.weight", "attn_k_norm.weight"] { layer(name, F32, &[hd])?; }
+            }
+            LayerKind::Delta => {
+                layer("attn_qkv.weight", Q2_0, &[embed, channels])?;
+                layer("attn_gate.weight", Q2_0, &[embed, inner])?;
+                layer("ssm_out.weight", Q2_0, &[inner, embed])?;
+                for name in ["ssm_alpha.weight", "ssm_beta.weight"] { layer(name, F32, &[embed, nv])?; }
+                for name in ["ssm_a", "ssm_dt.bias"] { layer(name, F32, &[nv])?; }
+                layer("ssm_norm.weight", F32, &[state])?;
+                layer("ssm_conv1d.weight", F32, &[c.ssm_conv as u64, channels])?;
+            }
+        }
+    }
+    ensure!(consumed == g.tensors.len(), "unsupported tensors outside the Pascal dense execution path");
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_model, GgmlType, Model};
+    use half::f16;
+    use std::io::Write;
+
+    struct SyntheticOpts<'a> {
+        arch: &'a str,
+        name: &'a str,
+        extra_note: Option<&'a str>,
+        layers: u32,
+        vocab: u32,
+        embed: u32,
+        ff: u32,
+        head_dim: u32,
+        value_dim: Option<u32>,
+        heads: Option<(u32, u32)>,
+        hadamard_block: u32,
+        ssm_value_heads: u32,
+        attention_only: bool,
+        separate_head: bool,
+        populate: bool,
+        ptq_all: bool,
+        ptq_tensors: &'a [&'a str],
+        skip_tensor: Option<&'a str>,
+        bad_shape_tensor: Option<&'a str>,
+        bad_type_tensor: Option<&'a str>,
+    }
+
+    impl Default for SyntheticOpts<'_> {
+        fn default() -> Self {
+            Self {
+                arch: "qwen35", name: "Synthetic Bonsai", extra_note: None, layers: 4, vocab: 128, embed: 2048,
+                ff: 6144, head_dim: 256, value_dim: None, heads: None, hadamard_block: 512, ssm_value_heads: 16,
+                attention_only: false, separate_head: false, populate: false, ptq_all: false, ptq_tensors: &[],
+                skip_tensor: None, bad_shape_tensor: None, bad_type_tensor: None,
+            }
+        }
+    }
+
+    fn write_synthetic_bonsai_gguf(path: &std::path::Path, opts: &SyntheticOpts<'_>) -> anyhow::Result<()> {
+        fn push_str(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+            push_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(b, v);
+        }
+        fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) {
+            push_str(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_bool(b: &mut Vec<u8>, k: &str, v: bool) {
+            push_str(b, k);
+            b.extend_from_slice(&7u32.to_le_bytes());
+            b.push(u8::from(v));
+        }
+        fn kv_arr_u32(b: &mut Vec<u8>, k: &str, vals: &[u32]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { b.extend_from_slice(&v.to_le_bytes()); }
+        }
+        fn kv_arr_i32(b: &mut Vec<u8>, k: &str, vals: &[i32]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&5u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { b.extend_from_slice(&v.to_le_bytes()); }
+        }
+        fn kv_arr_str(b: &mut Vec<u8>, k: &str, vals: &[&str]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { push_str(b, v); }
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = Vec::new();
+        let mut push_t = |name: String, dims: &[u64], ty: u32| {
+            if opts.skip_tensor == Some(name.as_str()) { return; }
+            let dims = if opts.bad_shape_tensor == Some(name.as_str()) { vec![1024] } else { dims.to_vec() };
+            let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
+            let ty = if (opts.ptq_all && ty == 42) || opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
+            tensors.push((name, dims, ty));
+        };
+        let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
+        let (heads, kv_heads) = opts.heads.unwrap_or_else(|| if opts.separate_head { (16, 4) } else { (8, 2) });
+        let (q, kv) = (u64::from(heads) * hd, u64::from(kv_heads) * hd);
+        let nv = u64::from(opts.ssm_value_heads);
+        let inner = nv * 128;
+        let channels = inner + 2 * 16 * 128;
+        push_t("token_embd.weight".into(), &[embed, u64::from(opts.vocab)], 42);
+        push_t("output_norm.weight".into(), &[embed], 0);
+        let mut rotated = Vec::new();
+        if opts.separate_head {
+            push_t("output.weight".into(), &[embed, u64::from(opts.vocab)], 42);
+            rotated.push("output.weight".to_string());
+        }
+        for il in 0..opts.layers {
+            for (name, dims) in [
+                ("ffn_gate.weight", [embed, ff]),
+                ("ffn_up.weight", [embed, ff]),
+                ("ffn_down.weight", [ff, embed]),
+            ] {
+                let full = format!("blk.{il}.{name}");
+                rotated.push(full.clone());
+                push_t(full, &dims, 42);
+            }
+            for name in ["attn_norm.weight", "post_attention_norm.weight"] {
+                push_t(format!("blk.{il}.{name}"), &[embed], 0);
+            }
+            if opts.attention_only || il % 4 == 3 {
+                for (name, dims) in [
+                    ("attn_q.weight", [embed, 2 * q]), ("attn_k.weight", [embed, kv]),
+                    ("attn_v.weight", [embed, kv]), ("attn_output.weight", [q, embed]),
+                ] {
+                    let full = format!("blk.{il}.{name}");
+                    rotated.push(full.clone());
+                    push_t(full, &dims, 42);
+                }
+                for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                    push_t(format!("blk.{il}.{name}"), &[hd], 0);
+                }
+            } else {
+                for (name, dims) in [
+                    ("attn_qkv.weight", [embed, channels]), ("attn_gate.weight", [embed, inner]),
+                    ("ssm_out.weight", [inner, embed]),
+                ] {
+                    let full = format!("blk.{il}.{name}");
+                    rotated.push(full.clone());
+                    push_t(full, &dims, 42);
+                }
+                for name in ["ssm_alpha.weight", "ssm_beta.weight"] {
+                    push_t(format!("blk.{il}.{name}"), &[embed, nv], 0);
+                }
+                for name in ["ssm_a", "ssm_dt.bias"] {
+                    push_t(format!("blk.{il}.{name}"), &[nv], 0);
+                }
+                push_t(format!("blk.{il}.ssm_norm.weight"), &[128], 0);
+                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, channels], 0);
+            }
+        }
+
+        let arch = opts.arch;
+        let rot_refs: Vec<&str> = rotated.iter().map(String::as_str).collect();
+        let mut widths = vec![opts.embed, opts.ff, q as u32, inner as u32];
+        widths.sort_unstable();
+        widths.dedup();
+        let sign_vals: Vec<i32> = widths.iter().enumerate().flat_map(|(slot, &width)|
+            (0..width as usize).map(move |i| if i % (slot + 2) == 0 { -1 } else { 1 })).collect();
+        let mut kvs = Vec::new();
+        let mut nkv = 0u64;
+        macro_rules! add_kv {
+            ($f:ident, $k:expr, $v:expr) => {{ $f(&mut kvs, $k, $v); nkv += 1; }};
+        }
+        add_kv!(kv_str, "general.architecture", arch);
+        add_kv!(kv_str, "general.name", opts.name);
+        if let Some(note) = opts.extra_note {
+            add_kv!(kv_str, "general.description", note);
+        }
+        add_kv!(kv_u32, &format!("{arch}.block_count"), opts.layers);
+        add_kv!(kv_u32, &format!("{arch}.embedding_length"), opts.embed);
+        add_kv!(kv_u32, &format!("{arch}.feed_forward_length"), opts.ff);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count"), heads);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count_kv"), kv_heads);
+        add_kv!(kv_u32, &format!("{arch}.attention.key_length"), opts.head_dim);
+        if let Some(value_dim) = opts.value_dim {
+            add_kv!(kv_u32, &format!("{arch}.attention.value_length"), value_dim);
+        }
+        add_kv!(kv_u32, &format!("{arch}.rope.dimension_count"), 64);
+        add_kv!(kv_f32, &format!("{arch}.rope.freq_base"), 10_000_000.0);
+        add_kv!(kv_f32, &format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6);
+        add_kv!(kv_arr_u32, &format!("{arch}.rope.dimension_sections"), &[11, 11, 10, 0]);
+        if opts.attention_only {
+            add_kv!(kv_u32, &format!("{arch}.full_attention_interval"), 1);
+        } else {
+            add_kv!(kv_u32, &format!("{arch}.ssm.group_count"), 16);
+            add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), opts.ssm_value_heads);
+            add_kv!(kv_u32, &format!("{arch}.ssm.state_size"), 128);
+            add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), inner as u32);
+            add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
+        }
+        add_kv!(kv_u32, "prism.hadamard.version", if opts.separate_head { 1 } else { 2 });
+        add_kv!(kv_bool, "prism.hadamard.tied_output", !opts.separate_head);
+        add_kv!(kv_str, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+        add_kv!(kv_str, "prism.hadamard.axis", "input-last-dimension");
+        add_kv!(kv_u32, "prism.hadamard.block_size", opts.hadamard_block);
+        if opts.ssm_value_heads > 16 {
+            add_kv!(kv_bool, "prism.hadamard.gdn_v_grouped", true);
+        }
+        add_kv!(kv_arr_str, "prism.hadamard.inverse_weight_names", &["token_embd.weight"]);
+        add_kv!(kv_arr_str, "prism.hadamard.weight_names", &rot_refs);
+        add_kv!(kv_str, "prism.hadamard.sign_mode", "explicit");
+        add_kv!(kv_arr_u32, "prism.hadamard.sign_widths", &widths);
+        add_kv!(kv_arr_i32, "prism.hadamard.sign_values", &sign_vals);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&nkv.to_le_bytes());
+        buf.extend_from_slice(&kvs);
+        let sizes: Vec<usize> = tensors.iter().map(|(_, dims, ty)| {
+            GgmlType::from_u32(*ty).unwrap().row_bytes(dims[0]) * dims[1..].iter().product::<u64>() as usize
+        }).collect();
+        let mut offset = 0;
+        for ((name, dims, ty), &size) in tensors.iter().zip(&sizes) {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims { buf.extend_from_slice(&d.to_le_bytes()); }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&(offset as u64).to_le_bytes());
+            if opts.populate { offset += size.next_multiple_of(32); }
+        }
+        let data_offset = buf.len().next_multiple_of(32);
+        buf.resize(data_offset, 0);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        f.write_all(&buf)?;
+        if opts.populate {
+            for (i, ((_, _, ty), &size)) in tensors.iter().zip(&sizes).enumerate() {
+                let mut data = vec![0; size.next_multiple_of(32)];
+                match ty {
+                    0 => {
+                        for x in data[..size].chunks_exact_mut(4) {
+                            x.copy_from_slice(&1f32.to_le_bytes());
+                        }
+                    }
+                    42 | 143 => {
+                        let scale = f16::from_f32(1.0 / 128.0).to_le_bytes();
+                        for (b, block) in data[..size].chunks_exact_mut(if *ty == 143 { 28 } else { 36 }).enumerate() {
+                            let code = (i + b + b / 11) % 3;
+                            if *ty == 143 {
+                                block[..24].fill([0, 128, 255][code]);
+                                block[24..26].fill([0, 127, 253][code]);
+                                block[26..28].copy_from_slice(&scale);
+                            } else {
+                                for q2 in block.chunks_exact_mut(18) {
+                                    q2[..2].copy_from_slice(&scale);
+                                    q2[2..].fill(code as u8 * 0x55);
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                f.write_all(&data)?;
+            }
+            f.flush()?;
+        } else {
+            f.flush()?;
+            f.get_ref().set_len((data_offset + sizes.into_iter().max().unwrap()) as u64)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_a_allows_compatible_profile_with_other_name_and_size() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_a_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("renamed-bonsai.gguf");
+        let opts = SyntheticOpts {
+            name: "Renamed-Custom-Dense",
+            extra_note: Some("harmless metadata changing file size"),
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        check_model(&model, 256, 32)?;
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_a_rejects_incompatible_arch_geometry_and_tensors() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_a_err_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let cases = [
+            ("bad_arch.gguf", SyntheticOpts { arch: "qwen3", ..Default::default() }),
+            ("bad_geom.gguf", SyntheticOpts { head_dim: 128, ..Default::default() }),
+            ("missing_tensor.gguf", SyntheticOpts { skip_tensor: Some("blk.0.attn_norm.weight"), ..Default::default() }),
+            ("bad_shape.gguf", SyntheticOpts { bad_shape_tensor: Some("blk.0.attn_norm.weight"), ..Default::default() }),
+            ("bad_type.gguf", SyntheticOpts { bad_type_tensor: Some("blk.3.attn_q.weight"), ..Default::default() }),
+        ];
+        for (file, opts) in cases {
+            let path = dir.join(file);
+            write_synthetic_bonsai_gguf(&path, &opts)?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let model = Model::load(&gguf)?;
+            assert!(check_model(&model, 256, 32).is_err(), "{file} should be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_checks_model_capabilities_before_cuda() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_h_model_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { value_dim: Some(256), ..Default::default() })?;
+        {
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let mut model = Model::load(&gguf)?;
+            check_model(&model, 4096, 32)?;
+            for hd in [64, 128, 512] {
+                model.cfg.head_dim = hd;
+                let error = check_model(&model, 256, 32).unwrap_err().to_string();
+                assert!(error.contains(if hd == 512 { "unsupported" } else { "model decode is unvalidated" }), "{error}");
+            }
+            model.cfg.head_dim = 256;
+            for nkv in [0, 3, 9] {
+                model.cfg.n_head_kv = nkv;
+                assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("attention head counts"));
+            }
+            model.cfg.n_head = 16;
+            model.cfg.n_head_kv = 4;
+            let error = check_model(&model, 256, 32).unwrap_err().to_string();
+            assert!(error.contains("Q/KV=16/4") && error.contains("model decode is unvalidated"), "{error}");
+            model.cfg.n_head = 8;
+            model.cfg.n_head_kv = 2;
+            for n_rot in [0, 63, 258] {
+                model.cfg.n_rot = n_rot;
+                assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("text RoPE"));
+            }
+            model.cfg.n_rot = 64;
+            model.cfg.q_gate = false;
+            assert!(check_model(&model, 256, 32).is_err());
+            model.cfg.q_gate = true;
+            model.cfg.n_expert = 2;
+            assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("MoE"));
+        }
+
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { value_dim: Some(128), ..Default::default() })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("equal key and value"));
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_h_dense_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("other-dense.gguf");
+        let opts = SyntheticOpts {
+            name: "Other-Compatible-Dense",
+            layers: 4,
+            vocab: 256,
+            embed: 1024,
+            ff: 4096,
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        check_model(&model, 1024, 32)?;
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_checks_linear_kv_context_boundaries() -> anyhow::Result<()> {
+        use super::check_kv_end;
+
+        for ctx in [256, 512, 1024, 2048, 4096] {
+            assert_eq!(check_kv_end(ctx - 32, 32, ctx, 0)?, ctx);
+            assert_eq!(check_kv_end(ctx - 1, 1, ctx, 0)?, ctx);
+            assert!(check_kv_end(ctx - 31, 32, ctx, 0).is_err());
+            assert!(check_kv_end(ctx, 1, ctx, 0).is_err());
+            assert!(check_kv_end(ctx, 0, ctx, 0).is_err());
+            assert!(check_kv_end(ctx - 1, 1, ctx, 1).is_err());
+        }
+        assert!(check_kv_end(usize::MAX, 1, 4096, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_b_ctx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-ctx.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        for ctx in [256usize, 512, 1024, 2048, 4096] {
+            check_model(&model, ctx, 32)?;
+            let b = super::budget(&model, ctx, 32, 4, 256 << 20, false)?;
+            assert_eq!(super::kv_bytes(&model, ctx), 2 * 2 * 256 * 2 * ctx);
+            assert!(super::check_vram_budget(b.required()?, 2048 << 20, b.required()?, ctx, "test").is_ok());
+            assert!(super::check_vram_budget(b.required()? - 1, 2048 << 20, b.required()?, ctx, "test").is_err());
+        }
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_ptq_policy_layout_and_budget() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_ptq_layout_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("ptq.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { ptq_all: true, ..Default::default() })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        assert!(super::check_model_profile(&model, 256, 32, false, false).is_err());
+        super::check_model_profile(&model, 256, 32, false, true)?;
+        let b = super::budget(&model, 256, 32, 4, 256 << 20, true)?;
+        assert!(b.compressed_staging > 0);
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_classifies_unrecoverable_cuda_errors() {
+        use cudarc::driver::{result::DriverError, sys::CUresult::*};
+        let err = anyhow::Error::new(DriverError(CUDA_ERROR_ILLEGAL_ADDRESS));
+        assert!(super::cuda_context_lost(&err));
+        let oom = anyhow::Error::new(DriverError(CUDA_ERROR_OUT_OF_MEMORY));
+        assert!(!super::cuda_context_lost(&oom));
+    }
+}
