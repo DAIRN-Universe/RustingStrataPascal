@@ -127,6 +127,12 @@ pub fn missing() -> anyhow::Error {
 /// compute-sanitizer name the source line, `-G` turns the optimizer off). Part of the cubin cache key.
 pub fn extra_opts() -> String { std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default() }
 
+/// Compile the SM 6.1 module on the calling thread with an explicit status line.
+pub(crate) fn pascal_cubin(src: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    crate::say!("{label}");
+    cubin(src, "sm_61")
+}
+
 /// Compile `src` to a cubin for `arch`.
 pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {
     let n = lib().ok_or_else(missing)?;
