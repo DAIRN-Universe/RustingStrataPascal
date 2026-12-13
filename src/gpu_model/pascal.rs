@@ -775,4 +775,79 @@ mod tests {
         let oom = anyhow::Error::new(DriverError(CUDA_ERROR_OUT_OF_MEMORY));
         assert!(!super::cuda_context_lost(&oom));
     }
+
+    #[test]
+    fn rs07_a_streaming_rejects_resident_layers_over_n_layer() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_stream_bounds_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bounds.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        super::check_streaming(&model, 0)?;
+        super::check_streaming(&model, model.cfg.n_layer)?;
+        assert!(super::check_streaming(&model, model.cfg.n_layer + 1).is_err());
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_a_pack_dense_stream_layout_alignment_and_bounds() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_stream_layout_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("layout.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { populate: true, ..Default::default() })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        let packed = super::super::pack_dense_stream_layers(&model, 1, false)?;
+        assert_eq!(packed.layers.len(), model.cfg.n_layer - 1);
+        for (idx, layer_bytes) in packed.layers.iter().enumerate() {
+            assert!(layer_bytes.len() <= packed.max_bytes);
+            let il = idx + 1;
+            for spec in packed.specs.iter().filter(|spec| spec.il == il) {
+                assert_eq!(spec.source.offset % super::super::STREAM_ALIGN, 0);
+                let slice = &layer_bytes[spec.source.offset..spec.source.offset + spec.source.bytes];
+                assert_eq!(slice, model.w.layer(il, spec.name)?.data);
+            }
+        }
+        let b_res = super::budget(&model, 256, 32, model.cfg.n_layer, 0, false)?;
+        let b_str = super::budget(&model, 256, 32, 1, 0, false)?;
+        assert_eq!(b_res.staging, 0);
+        assert!(b_str.staging >= packed.max_bytes && b_str.resident_weights < b_res.resident_weights);
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_g_64_layer_geometry_and_budget() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("rs07_g_64_{}.gguf", std::process::id()));
+        let opts = SyntheticOpts {
+            name: "Synthetic 64-Layer Dense",
+            layers: 64,
+            vocab: 256,
+            embed: 5120,
+            ff: 17408,
+            head_dim: 256,
+            heads: Some((24, 4)),
+            hadamard_block: 512,
+            ssm_value_heads: 48,
+            separate_head: true,
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 256, 32).is_err());
+        super::check_model_profile(&model, 256, 32, true, false)?;
+        let b = super::budget(&model, 256, 32, 0, 256 << 20, false)?;
+        assert!(b.staging > 0 && b.packed_host > 0);
+        drop(model);
+        drop(gguf);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }

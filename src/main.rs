@@ -590,6 +590,10 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Some((res, total, buf_bytes, htod_bytes, htod_transfers)) = g.stream_stats() {
+                say!("Pascal dense layer H2D: {} B in {} transfers ({res}/{total} resident, {} KB buffer)",
+                    htod_bytes, htod_transfers, buf_bytes >> 10);
+            }
             if let Err(e) = g.sync_saved_to_prompt_cache() {
                 say!("warning: could not save prompt cache: {e:#}");
             }
