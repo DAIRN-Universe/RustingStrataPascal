@@ -1,6 +1,20 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
 
+// Below Volta only the compute_61 profile with FP16 K/V and SIMT prefill is admitted.
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if __CUDA_ARCH__ != 610 || !MMA_FMA || GEMM_TC || DP4A_PREFILL || ATTN_F16X2 || K_MODE || V_MODE
+#error Unsupported pre-Volta CUDA source profile
+#endif
+#endif
+
+#ifndef DP4A_PREFILL
+#define DP4A_PREFILL MMA_FMA
+#endif
+#ifndef ATTN_F16X2
+#define ATTN_F16X2 MMA_FMA
+#endif
+
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -958,6 +972,9 @@ template <> struct QS<12> : QI<12> {
 };
 #endif
 
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#error Quantized CUDA decode requires native DP4A
+#endif
 template <int T, int SBB, bool P, class Q = QI<T>>
 __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
@@ -1447,11 +1464,12 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
+#define VOLTA_MMA884 (!STRATA_HIP && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && GEMM_TC)
+#if VOLTA_MMA884
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
 // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
-// the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
+// the Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
 __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -1460,7 +1478,7 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
-#if !STRATA_HIP
+#if ATTN_F16X2 && !STRATA_HIP
 __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
     u32 r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -1495,7 +1513,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
         xr[q] = r >= tl.cnt ? nullptr : XH ? (const float*)((const u16*)x + off) : x + off;
     }
     float acc[2][4][4] = {};
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
     // Same 32 f32 storage as acc, seen as 4 m8 tiles x 8 D registers: accv[j][i] == &acc[0][0][0][j*8+i].
     float (&accv)[4][8] = reinterpret_cast<float (&)[4][8]>(acc);
 #endif
@@ -1584,7 +1602,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
 #pragma unroll
                     for (int i = 0; i < 8; i++) t[i] = r[i];
                 }
-#elif __CUDA_ARCH__ < 800 && GEMM_TC
+#elif VOLTA_MMA884
             // Volta: eight m8n8k4 ops replace one m16n8k16 for the same 16-deep k step. The four computations of
             // each instruction are selected by c = g & 3: SM == false maps them to the four n8 tiles (m8 = j, n8 =
             // c, 32 f32 per lane in accv[0..3]); SM == true maps them to the four 8x8 quadrants of the 16x16 warp
@@ -1645,7 +1663,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
                 }
             }
     }
-#elif __CUDA_ARCH__ < 800 && GEMM_TC
+#elif VOLTA_MMA884
     // m8n8k4 D layout (PTX ISA 8.5 §9.7.13.4.1): register i = 4*p4 + 2*p2 + e sits at row (t & 1) + 2*p2 + 4*hi
     // and column (t & 2) + 4*p4 + e of the 8x8 tile. For each fixed c, lanes {4c..4c+3} and {16+4c..19+4c} cover
     // that tile exactly once; the tile itself is picked by c (n8 = c) and j (m8 = j), or by c alone for SM.
@@ -1742,7 +1760,7 @@ static_assert((64 * (GEMM_BK / 8)) % (2 * GEMM_BM) == 0, "whole W groups per thr
 #endif
 // gemmm_* (batched decode of 33 to 64 positions, tiles == 0): 64 positions a block, x as halves (x_to_f16). With mma16816, the SM layout
 // over two 32-position halves; elsewhere gemm_*'s big tile.
-#if GEMM_WMMA || (__CUDA_ARCH__ < 800 && GEMM_TC)
+#if GEMM_WMMA || VOLTA_MMA884
 #define GEMMM_BODY(T, SBB) gemm_q<T, SBB, GEMM_BM, GEMM_BK, false, 1, true>(tiles, wd, nd, x, x_stride, xrow, y, y_stride, rows, n64, act, sc, yo, yo_stride, yact, cnt)
 #else
 #define GEMMM_BODY(T, SBB) gemm_q<T, SBB, GEMM_BM, GEMM_BK, true, 2, true>(tiles, wd, nd, x, x_stride, xrow, y, y_stride, rows, n64, act, sc, yo, yo_stride, yact, cnt)
@@ -1910,7 +1928,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #if STRATA_HIP
 #define GEMMI_DP4A 1
 #else
-#define GEMMI_DP4A MMA_FMA
+#define GEMMI_DP4A DP4A_PREFILL
 #endif
 // The 8-bit WMMA (compat.h): ~3 cycles a 16x16x16 tile against the f16 form's 16, but it accumulates int32, so a
 // weight scale needs its own fold. It runs where the card has the intrinsic and STRATA_HIP_WMMA is on.
@@ -4144,6 +4162,22 @@ extern "C" __global__ void ink_slots(const int* ids, const float* wts, const int
 
 // ink_ffn_sum of the pool's experts (wh, 0 for an expert on the CPU) plus, when one missed, the CPU worker's sum at
 // word y_off of the mailbox, once its done flag is step[1].
+// A CPU mailbox consumer must observe the matching completion before reading
+// the payload. Pascal mailbox ordering and timeout behavior are unvalidated.
+template <unsigned Delay, unsigned SpinLimit>
+__device__ __forceinline__ void wait_cpu_mailbox(const unsigned int* mb, unsigned seq) {
+#if !STRATA_HIP && __CUDA_ARCH__ == 610
+    __trap();
+#else
+    unsigned spins = 0;
+    while (((volatile const unsigned int*)mb)[16] != seq) {
+        __nanosleep(Delay);
+        if (++spins == SpinLimit) __trap();
+    }
+    __threadfence_system();
+#endif
+}
+
 extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const float* wh, int k, int n, const unsigned int* mb,
                                           int y_off, const int* step, const int* slots) {
     unsigned int seq = step[1];
@@ -4151,14 +4185,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
     if (threadIdx.x == 0) {
         int m = 0;
         for (int j = 0; j < k; j++) m |= slots[j] < 0;
-        if (m) {
-            unsigned int spins = 0;
-            while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
-                if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
-            }
-            __threadfence_system();
-        }
+        if (m) wait_cpu_mailbox<100, (1u << 27)>(mb, seq);
         miss = m;
     }
     __syncthreads();
@@ -7150,14 +7177,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
     if (threadIdx.x == 0) {
         int m = 0;
         if (mb) for (int j = 0; j < k; j++) m |= slots[j] < 0;
-        if (m) {
-            unsigned int spins = 0;
-            while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
-                if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
-            }
-            __threadfence_system();
-        }
+        if (m) wait_cpu_mailbox<100, (1u << 27)>(mb, seq);
         miss = m;
     }
     __syncthreads();
@@ -7461,7 +7481,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
     extern __shared__ __align__(16) u16 fa_sm[];
     u16 *qs = fa_sm, *ks = qs + FA_BQ * PQ, *vs = ks + FA_BKL * PQ;
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
     // Volta only: warp-private P tile for the PV A fragments (see the staging in the PV step below). Appended after
     // `vs` so the qs/ks/vs offsets above do not move; FA_BQ * (FA_BKL + 8) halves = 5120 B.
     u16* ps = vs + FA_BKL * PQ;
@@ -7492,7 +7512,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #if V_MODE >= 4
     float invr[2] = {1.f, 1.f};
 #endif
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
     // Same storage as o / extra softmax state for the m8n8k4 layout (PTX ISA 8.5 §9.7.13.4.1). o2[j][grp][i] ==
     // &o[0][0][j * HD / 4 + grp * 8 + i]: the lane owns 4 rows (query half j, p2), so m and l need four entries each;
     // the m16n8k16 m / l above are dead here.
@@ -7584,7 +7604,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         // the shifted word must be read tile-relative and cut to the tile's 4 blocks. A warp whose 16 rows see none
         // of them skips the tile (its keys would add exactly nothing).
         // (VM, the tile's block bits, is defined above the loop.)
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
         // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
         int qp2[2][2];
         unsigned vis2[2][2];
@@ -7634,7 +7654,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                 for (int i = 0; i < 4; i++)
                     s[ng][i] = sw[(g + 8 * (i >> 1)) * PW + ng * 8 + 2 * t4 + (i & 1)];
         }
-#elif __CUDA_ARCH__ < 800 && GEMM_TC
+#elif VOLTA_MMA884
         // Same 16 f32 storage as s, seen as m8n8k4 D registers: s2[ng][j][4*p4 + 2*p2 + e] is S[8*j + (t & 1) +
         // 2*p2 + 4*hi][8*(4*ng + c) + (t & 2) + 4*p4 + e] of the 16 x FA_BKL score tile. Every lane holds the four
         // computations its c selects, so the warp must stay in uniform control flow (`skip` is warp-uniform).
@@ -7703,7 +7723,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         if (kn <= last) ld(kn, ks, kc);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
         if (!skip) {
         const int c = g & 3, hi = g >> 2;
         // Mask, then the row max over the lane's keys and the three shuffles that reach the other eight lanes holding
@@ -7830,7 +7850,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                 __syncwarp();
             }
         }
-#elif __CUDA_ARCH__ < 800 && GEMM_TC
+#elif VOLTA_MMA884
         // P -> the warp-private staging tile: the m8n8k4 A fragment of the PV product wants row t + 4*hi and four
         // contiguous keys per lane, which the QK^T D layout does not give for free. One 32-bit store per half pair;
         // the __syncwarp() publishes the tile to the mma step below (the next tile's stores follow the loop's
@@ -7867,7 +7887,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                     }
                 }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif ATTN_F16X2 && !STRATA_HIP
         if (!skip) {
             u32 p0[FA_BKL], p1[FA_BKL];
 #pragma unroll
@@ -7925,7 +7945,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
         k0 = kn;
     }
-#if __CUDA_ARCH__ < 800 && GEMM_TC
+#if VOLTA_MMA884
     const int c = g & 3, hi = g >> 2;
     // One reduction of the lane's row sums after the last tile: the eight lanes holding a row split its keys.
 #pragma unroll
@@ -8516,10 +8536,5 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
     }
 }
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
-    unsigned int s = seq[0], spins = 0;
-    while (((volatile const unsigned int*)mb)[16] != s) {
-        __nanosleep(64);
-        if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
-    }
-    __threadfence_system();
+    wait_cpu_mailbox<64, (1u << 28)>(mb, seq[0]);
 }
