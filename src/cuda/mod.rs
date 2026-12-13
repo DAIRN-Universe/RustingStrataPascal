@@ -1359,14 +1359,26 @@ impl Gpu {
         for (i, c) in src.chunks(RING).enumerate() {
             if *head + c.len() > RING { *head = 0; }
             let (a, b) = (*head, *head + c.len());
-            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
+            while busy.iter().any(|&(s, e, _)| s < b && a < e) {
+                busy.front().unwrap().2.synchronize()?;
+                busy.pop_front();
+            }
             unsafe {
                 let p = base.add(a);
                 std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
                 result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
             }
-            busy.push_back((a, b, st.record_event(None)?));
-            *head = b;
+            match st.record_event(None) {
+                Ok(ev) => {
+                    busy.push_back((a, b, ev));
+                    *head = b;
+                }
+                Err(err) => {
+                    // Do not leave an in-flight copy from [a, b) untracked in the staging ring.
+                    let _ = st.synchronize();
+                    return Err(err.into());
+                }
+            }
         }
         Ok(())
     }
