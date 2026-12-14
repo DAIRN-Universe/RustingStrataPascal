@@ -176,6 +176,8 @@ pub struct Gpu {
     pub int8_mma: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
     turing: bool,
+    /// Experimental Pascal (sm_61, 48 KB fixed shared memory per block): uses 32-query / 16-key tiles (64 threads) for head_dim 256 prefill attention.
+    pascal: bool,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -433,10 +435,27 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
 /// knows the `qs/ks/vs/ps` layout; both `dyn_shmem_need` and `attn_prefill_m` call it.
 fn attn_prefill_smem(hd: usize) -> usize { attn_prefill_smem_bk(hd, FA_BK) }
 
+/// `attn_prefill_smem` for a query tile of `bq` rows and K/V tile depth of `bk` keys.
+pub(crate) const fn attn_prefill_smem_bq_bk(hd: usize, bq: usize, bk: usize) -> usize {
+    let pq = hd + ATTN_SMEM_PAD;
+    2 * (bq + 2 * bk) * pq + 2 * bq * (bk + ATTN_SMEM_PAD)
+}
+
 /// `attn_prefill_smem` for a K/V tile depth of `bk` keys (16 on Turing at head_dim 256, else `FA_BK`).
 pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
-    let pq = hd + ATTN_SMEM_PAD;
-    2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
+    attn_prefill_smem_bq_bk(hd, FA_BQ, bk)
+}
+
+/// Host launch geometry `(bq, bk, threads, dynamic_smem)` for `attn_prefill_{hd}`, matching `FA_BQ_FOR`, `FA_BK_FOR`,
+/// and `FA_THREADS_FOR` in `kernels.cu`.
+pub(crate) const fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
+    if pascal && hd == 256 && !llama {
+        (32, 16, 64, attn_prefill_smem_bq_bk(256, 32, 16))
+    } else if turing && hd == 256 {
+        (FA_BQ, 16, 128, attn_prefill_smem_bk(256, 16))
+    } else {
+        (FA_BQ, FA_BK, 128, attn_prefill_smem_bk(hd, FA_BK))
+    }
 }
 
 /// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
@@ -872,8 +891,14 @@ impl Gpu {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
-            // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
+            // Turing (64 KB shared memory) runs head_dim 256 prefill attention at 16 keys; Pascal (48 KB, default
+            // numerics) runs it at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
+            let need = match need {
+                Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
+                    Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
+                }
+                x => x,
+            };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
@@ -905,7 +930,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1574,6 +1599,7 @@ impl Backend for Gpu {
             kv_v_mode: self.kv_v_mode,
             int8_mma: self.int8_mma,
             turing: self.turing,
+            pascal: self.pascal,
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -2427,19 +2453,18 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
-        let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
-        let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        let llama = llama_numerics();
+        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
         let name = format!("attn_prefill_{hd}");
         let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
-        anyhow::ensure!(stat + smem as usize <= self.max_smem as usize,
-            "attention prefill: head_dim {hd} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
-            stat + smem as usize, self.max_smem);
+        anyhow::ensure!(stat + smem <= self.max_smem as usize,
+            "attention prefill: head_dim {hd}{} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
+            if llama { " (--llama-numerics)" } else { "" }, stat + smem, self.max_smem);
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
-        launch!(self, &name, cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+        launch!(self, &name, cfg((t.div_ceil(bq) as u32, nh as u32), threads, smem as u32),
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }

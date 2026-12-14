@@ -1,4 +1,4 @@
-use super::{Gpu, arch_support_error, attn_prefill_smem, device_source, dyn_shmem_optin, kernel_names_with, min_arch_error_with, nvrtc};
+use super::{Gpu, arch_support_error, attn_prefill_geom, attn_prefill_smem, device_source, dyn_shmem_optin, kernel_names_with, min_arch_error_with, nvrtc};
 use crate::backend::{ATT_SPLITS, Backend};
 use crate::cpu_worker::{DONE, IDS, Mailbox, REQ};
 use crate::gpu_model::GpuModel;
@@ -45,9 +45,19 @@ fn pascal_arch_and_nvrtc_policy() {
 fn pascal_shared_memory_policy() {
     assert_eq!(dyn_shmem_optin(72704, 0, PASCAL_SMEM), None);
     assert_eq!(dyn_shmem_optin(usize::MAX, 2112, PASCAL_SMEM), None);
+    // Pascal default numerics: HD=64, HD=128, and adapted HD=256 (32x16, 64 threads) all fit within 48 KiB.
+    assert_eq!(attn_prefill_geom(64, true, false, false), (64, 32, 128, 23552));
+    assert_eq!(attn_prefill_geom(128, true, false, false), (64, 32, 128, 39936));
+    assert_eq!(attn_prefill_geom(256, true, false, false), (32, 16, 64, 35328));
+    assert!(attn_prefill_geom(256, true, false, false).3 + 128 + 2048 <= PASCAL_SMEM);
+    // Pascal --llama-numerics keeps 128-thread geometry and exceeds 48 KiB at HD=256 (explicitly rejected).
+    assert_eq!(attn_prefill_geom(256, true, false, true), (64, 32, 128, 72704));
+    assert!(attn_prefill_geom(256, true, false, true).3 > PASCAL_SMEM);
+    // SM 7.0+ geometries remain unchanged.
+    assert_eq!(attn_prefill_geom(256, false, true, false), (64, 16, 128, 53760));
+    assert_eq!(attn_prefill_geom(256, false, false, false), (64, 32, 128, 72704));
     assert!(attn_prefill_smem(64) <= PASCAL_SMEM);
     assert!(attn_prefill_smem(128) <= PASCAL_SMEM);
-    assert!(attn_prefill_smem(256) > PASCAL_SMEM);
 }
 
 #[test]
@@ -207,13 +217,43 @@ fn pascal_kv_decode_gqa_and_prefill_match_cpu() -> anyhow::Result<()> {
             compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 1e-4)?;
         }
 
-        // Batched prefill attention: hd=128 fits 48 KiB; hd=256 must fail cleanly with shared-memory error.
-        let pf_res = backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), 1, nh, nkv, hd, scale, 0, 0, 0, 0);
-        if hd == 128 {
-            pf_res?;
-            compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 2e-3)?;
-        } else {
-            ensure!(pf_res.is_err(), "attn_prefill_256 should be rejected on 48 KiB SM 6.1");
+        // Batched prefill attention: both hd=128 and adapted hd=256 (32x16, 64 threads) fit 48 KiB on SM 6.1.
+        backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), 1, nh, nkv, hd, scale, 0, 0, 0, 0)?;
+        compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 2e-3)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
+fn pascal_hd256_batched_prefill_boundaries() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let backend: &dyn Backend = &gpu;
+    let (nh, nkv, hd) = (8, 2, 256);
+    let stride = nkv * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let max_pos = 128;
+    let k = values(max_pos * stride, 11);
+    let v = values(max_pos * stride, 29);
+    let kh: Vec<u16> = k.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+    let vh: Vec<u16> = v.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+    let kc = backend.zeros::<u16>(max_pos * stride)?;
+    let vc = backend.zeros::<u16>(max_pos * stride)?;
+    backend.put(&kh, &kc, 0)?;
+    backend.put(&vh, &vc, 0)?;
+    let step = backend.zeros::<i32>(2)?;
+
+    for (pos0, nt) in [(0, 1), (0, 15), (0, 16), (0, 17), (0, 31), (0, 32), (0, 33), (0, 64), (19, 49)] {
+        let q = values(nt * nh * hd, 7 + pos0);
+        let dq = backend.zeros::<f32>(q.len())?;
+        let out = backend.zeros::<f32>(q.len())?;
+        backend.put(&q, &dq, 0)?;
+        backend.put(&[pos0 as i32, 0], &step, 0)?;
+        backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), nt, nh, nkv, hd, scale, 0, 0, 0, 0)?;
+        let got = backend.get::<f32>(&out, 0, q.len())?;
+        for t in 0..nt {
+            let expected = causal_attention(&q[t * nh * hd..(t + 1) * nh * hd], &kh, &vh, nh, nkv, hd, pos0 + t + 1);
+            compare(&got[t * nh * hd..(t + 1) * nh * hd], &expected, 2e-3)?;
         }
     }
     Ok(())
