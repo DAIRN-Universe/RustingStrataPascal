@@ -2807,6 +2807,9 @@ impl Backend for Gpu {
 }
 
 #[cfg(test)]
+mod pascal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
