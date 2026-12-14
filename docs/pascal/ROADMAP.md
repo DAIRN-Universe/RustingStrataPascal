@@ -94,4 +94,22 @@
 - Прежние этапы Pre-2 и G1–G5 из `RS05-D1 §13` не являются утверждёнными ТЗ.
 - Явный отказ для MoE на Pascal сохранён; код MoE upstream остаётся нетронутым.
 
-**Исключено:** адаптация и аппаратное тестирование MoE на Pascal.
+**Исключено:** адаптация и аппаратное тестирование MoE на Pascal (историческое решение от 2026-12-10; пересмотрено в RS10/RS11 в пользу нативной совместимости с upstream).
+
+## RS10 — Минимальный upstream-кандидат и аудит (исторический этап)
+
+- Проведены минимальный decode-only эксперимент (`f0670216`) и resident-only MoE (`e6753350`), показавшие избыточность отдельной подсистемы (`src/gpu_model/pascal.rs`, ограничения резидентности и привязки к конкретным моделям).
+- Технический аудит RS10 рекомендовал **Option C**: архитектурную совместимость SM 6.1 непосредственно внутри `src/cuda/` с полным переиспользованием `ExpertCache`, `CpuWorker`, `HostShare` и общих путей `GpuModel`.
+
+## RS11 & RS11-A — Нативная совместимость Pascal с upstream (`contrib/pascal-native`)
+
+| Этап | Коммит | Содержание | Статус |
+| --- | --- | --- | --- |
+| **RS11 (Option C)** | `b607afa3` | Нативная поддержка SM 6.1 в `src/cuda/kernels.cu` и `src/cuda/mod.rs` (opt-in `STRATA_EXPERIMENTAL_PASCAL=1`, NVRTC 12.x, pre-Volta `mailbox_pause`, фикс `fma_f16x2`, 48 KiB smem, полное переиспользование upstream MoE/hybrid/dense/KV). | **COMPILE-VALIDATED; HARDWARE VALIDATION PENDING** ([RS11.md](RS11.md)) |
+| **RS11-A (HD=256 Prefill)** | `e030514c` | Адаптация `attn_prefill_t<256>` (`FA_BQL=32, FA_BKL=16, 64 threads`, 35,328 B dynamic + 128 B static = 35,456 B <= 48 KiB). Итоговый производственный патч против `cf011c88`: 2 файла (`kernels.cu`, `mod.rs`), `+152 / -58`. Известное ограничение: `--llama-numerics` при HD=256 (53,376 B > 48 KiB) отклоняется явно. | **COMPILE-VALIDATED (`pascal-rs11a-compile-validated`); HARDWARE VALIDATION PENDING** ([RS11-A.md](RS11-A.md)) |
+
+### Подтверждённая на Acer компиляционная матрица (NVRTC 12.4.127)
+
+- Установлен `nvidia-cuda-nvrtc-cu12==12.4.127` в `/opt/cuda/nvrtc-12.4` (без драйвера и полного CUDA Toolkit).
+- Офлайн-компиляция `sm_61` (`f16` и `q8` KV) и кросс-архитектурная матрица `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90` пройдены: **0 различий** по размеру CUBIN, числу ядер и ресурсам для `sm_70–sm_90` между `cf011c88` и `e030514c` ([nvrtc-matrix.json](rs11a/nvrtc-matrix.json)).
+- Артефакты Lenovo (58 MiB, `rs11a-pascal-native.tar.gz`) и инкрементальный сценарий L1–L4: [LENOVO.md](rs11a/LENOVO.md), [lenovo-validate.sh](rs11a/lenovo-validate.sh).

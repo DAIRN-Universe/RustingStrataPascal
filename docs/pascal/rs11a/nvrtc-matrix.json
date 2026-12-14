@@ -1,0 +1,900 @@
+{
+  "sm_61": {
+    "rs11a": {
+      "cubin_bytes": 18952384,
+      "kernel_count": 575,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 76864,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291776
+        },
+        "attn_prefill_128": {
+          "text_bytes": 133824,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291776
+        },
+        "attn_prefill_256": {
+          "text_bytes": 162688,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291776
+        },
+        "attn_decode_128": {
+          "text_bytes": 11200,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340352
+        },
+        "attn_decode_256": {
+          "text_bytes": 12416,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340352
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 68864,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340352
+        },
+        "gemv_q4_k": {
+          "text_bytes": 11776,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981056
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 15488,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767488
+        },
+        "moe_route": {
+          "text_bytes": 16064,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651072
+        },
+        "moe_combine": {
+          "text_bytes": 6080,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505344
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 165.58
+    }
+  },
+  "sm_70": {
+    "upstream": {
+      "cubin_bytes": 20041760,
+      "kernel_count": 527,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 65024,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 107136,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 206592,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 13824,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 15616,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 82304,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17280,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 19840,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 27264,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 7040,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 138.43
+    },
+    "rs11a": {
+      "cubin_bytes": 20041760,
+      "kernel_count": 527,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 65024,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 107136,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 206592,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 13824,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 15616,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 82304,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17280,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 19840,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 27264,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 7040,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 138.23
+    }
+  },
+  "sm_75": {
+    "upstream": {
+      "cubin_bytes": 15426848,
+      "kernel_count": 527,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 43904,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 64512,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94976,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 13696,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 15360,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 77696,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 11264,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 13696,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 26752,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 7040,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 96.48
+    },
+    "rs11a": {
+      "cubin_bytes": 15426848,
+      "kernel_count": 527,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 43904,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 64512,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94976,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 13696,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 15360,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 77696,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 11264,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 13696,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 26752,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 7040,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 96.87
+    }
+  },
+  "sm_80": {
+    "upstream": {
+      "cubin_bytes": 26718688,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41984,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 60416,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 98560,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14464,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16128,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 80896,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17920,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20864,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 24832,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 175.58
+    },
+    "rs11a": {
+      "cubin_bytes": 26718688,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41984,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 60416,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 98560,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14464,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16128,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 80896,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17920,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20864,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 24832,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 177.77
+    }
+  },
+  "sm_86": {
+    "upstream": {
+      "cubin_bytes": 26508640,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41344,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59008,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94464,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14208,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16000,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 79872,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17536,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20736,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 25088,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 180.15
+    },
+    "rs11a": {
+      "cubin_bytes": 26508640,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41344,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59008,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94464,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14208,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16000,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 79872,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17536,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20736,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 25088,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 180.8
+    }
+  },
+  "sm_89": {
+    "upstream": {
+      "cubin_bytes": 26506592,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41344,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59008,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94464,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14208,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16000,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 79872,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17536,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20736,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 25088,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 181.44
+    },
+    "rs11a": {
+      "cubin_bytes": 26506592,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41344,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59008,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_prefill_256": {
+          "text_bytes": 94464,
+          "shared_bytes": 128,
+          "local_bytes": 0,
+          "min_stack": 6291808
+        },
+        "attn_decode_128": {
+          "text_bytes": 14208,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_256": {
+          "text_bytes": 16000,
+          "shared_bytes": 144,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 79872,
+          "shared_bytes": 2112,
+          "local_bytes": 0,
+          "min_stack": 7340384
+        },
+        "gemv_q4_k": {
+          "text_bytes": 17536,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 4981088
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 20736,
+          "shared_bytes": 0,
+          "local_bytes": 0,
+          "min_stack": 5767520
+        },
+        "moe_route": {
+          "text_bytes": 25088,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 8651104
+        },
+        "moe_combine": {
+          "text_bytes": 6912,
+          "shared_bytes": 16,
+          "local_bytes": 0,
+          "min_stack": 5505376
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 180.77
+    }
+  },
+  "sm_90": {
+    "upstream": {
+      "cubin_bytes": 27711616,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41984,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59648,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_prefill_256": {
+          "text_bytes": 95488,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_decode_128": {
+          "text_bytes": 15360,
+          "shared_bytes": 1168,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "attn_decode_256": {
+          "text_bytes": 17024,
+          "shared_bytes": 1168,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 82432,
+          "shared_bytes": 3136,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "gemv_q4_k": {
+          "text_bytes": 19072,
+          "shared_bytes": 1024,
+          "local_bytes": 0,
+          "min_stack": 4981264
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 21376,
+          "shared_bytes": 1024,
+          "local_bytes": 0,
+          "min_stack": 5767696
+        },
+        "moe_route": {
+          "text_bytes": 25344,
+          "shared_bytes": 1040,
+          "local_bytes": 0,
+          "min_stack": 8651280
+        },
+        "moe_combine": {
+          "text_bytes": 7680,
+          "shared_bytes": 1040,
+          "local_bytes": 0,
+          "min_stack": 5505552
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 188.75
+    },
+    "rs11a": {
+      "cubin_bytes": 27711616,
+      "kernel_count": 599,
+      "kernels": {
+        "attn_prefill_64": {
+          "text_bytes": 41984,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_prefill_128": {
+          "text_bytes": 59648,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_prefill_256": {
+          "text_bytes": 95488,
+          "shared_bytes": 1152,
+          "local_bytes": 0,
+          "min_stack": 6291984
+        },
+        "attn_decode_128": {
+          "text_bytes": 15360,
+          "shared_bytes": 1168,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "attn_decode_256": {
+          "text_bytes": 17024,
+          "shared_bytes": 1168,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "attn_decode_gqa_128": {
+          "text_bytes": 82432,
+          "shared_bytes": 3136,
+          "local_bytes": 0,
+          "min_stack": 7340560
+        },
+        "gemv_q4_k": {
+          "text_bytes": 19072,
+          "shared_bytes": 1024,
+          "local_bytes": 0,
+          "min_stack": 4981264
+        },
+        "moe_gemv_q4_k": {
+          "text_bytes": 21376,
+          "shared_bytes": 1024,
+          "local_bytes": 0,
+          "min_stack": 5767696
+        },
+        "moe_route": {
+          "text_bytes": 25344,
+          "shared_bytes": 1040,
+          "local_bytes": 0,
+          "min_stack": 8651280
+        },
+        "moe_combine": {
+          "text_bytes": 7680,
+          "shared_bytes": 1040,
+          "local_bytes": 0,
+          "min_stack": 5505552
+        }
+      },
+      "status": "PASS",
+      "elapsed_s": 185.91
+    }
+  }
+}
