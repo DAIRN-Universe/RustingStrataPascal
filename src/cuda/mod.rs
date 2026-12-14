@@ -467,21 +467,39 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
-/// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
-/// `invalid value for --gpu-architecture` from being the first thing the user sees.
+/// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 or sm_61 device must be compiled by NVRTC 12.x;
+/// saying it here keeps NVRTC's own `invalid value for --gpu-architecture` from being the first thing the user sees.
 fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
-    (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
-        "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x",
-        nvrtc.0, nvrtc.1, cc.0, cc.1))
+    if cc < (7, 5) && nvrtc.0 >= 13 {
+        return Some(format!(
+            "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) and older support; install toolkit/NVRTC 12.x",
+            nvrtc.0, nvrtc.1, cc.0, cc.1));
+    }
+    if cc == (6, 1) && nvrtc.0 < 12 {
+        return Some(format!(
+            "NVRTC {}.{} is too old for experimental Pascal (sm_61): install toolkit/NVRTC 12.x",
+            nvrtc.0, nvrtc.1));
+    }
+    None
 }
 
-/// The user-facing error for a device older than Volta, `None` for sm_70 and newer. The kernels need sm_70
-/// instructions (`__nanosleep`, `mma`): without this check NVRTC fails deep in the source on Pascal (sm_6x) and older
-/// (`identifier "__nanosleep" is undefined`). Checked before anything is compiled.
+/// Explicit opt-in for experimental NVIDIA Pascal (SM 6.1) CUDA support.
+pub fn pascal_requested() -> bool {
+    std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1")
+}
+
+/// The user-facing error for a device older than Volta, `None` for sm_70 and newer (and for sm_61 when opted in).
+/// Without `STRATA_EXPERIMENTAL_PASCAL=1`, Pascal and older cards are rejected before anything is compiled.
+#[cfg(test)]
 fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
+    min_arch_error_with(name, cc, false)
+}
+
+fn min_arch_error_with(name: &str, cc: (i32, i32), pascal_opt_in: bool) -> Option<String> {
+    if pascal_opt_in && cc == (6, 1) { return None; }
     (cc < (7, 0)).then(|| format!(
         "{name} is sm_{}{}: the CUDA backend requires sm_70 or newer (Volta, Turing, Ampere and later); \
-         Pascal and older cards have no tensor cores and are not supported",
+         Pascal and older cards have no tensor cores and are not supported (set STRATA_EXPERIMENTAL_PASCAL=1 for experimental sm_61)",
         cc.0, cc.1))
 }
 
@@ -568,7 +586,7 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
 /// it is attempted, instead of the whole module failing to load.
 fn dyn_shmem_optin(need: usize, stat: usize, optin: usize) -> Option<usize> {
     const DEFAULT: usize = 48 << 10;
-    (need > DEFAULT).then(|| need.min(optin.saturating_sub(stat)))
+    (optin > DEFAULT && need > DEFAULT).then(|| need.min(optin.saturating_sub(stat)))
 }
 
 /// `STRATA_SMEM_CARVEOUT`: the default `off` leaves the driver default, which the M2-T3 window measured as the
@@ -811,29 +829,41 @@ impl Gpu {
         let ctx = CudaContext::new(device).context("CUDA init")?;
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
+        let name = ctx.name().unwrap_or_default();
+        let pascal = pascal_requested() && (maj, min) == (6, 1);
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
-        if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
+        if let Some(msg) = min_arch_error_with(&name, (maj, min), pascal_requested()) {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
         }
         let int8_mma = maj >= 8;
-        let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
-            .unwrap_or(48 << 10).max(48 << 10) as u32;
+        let max_optin = if pascal {
+            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+                .unwrap_or(48 << 10) as u32
+        } else {
+            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+                .unwrap_or(48 << 10).max(48 << 10) as u32
+        };
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
         let gemm_fma = gemm_fma();
-        let name = ctx.name().unwrap_or_default();
-        let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
-        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
-        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        let mma_fma = pascal || turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
+        let fma_path = if (maj, min) >= (7, 5) || pascal { mma_fma } else { gemm_fma };  // the branch actually compiled
+        if pascal {
+            crate::say!("cuda device {device}: {name}, {arch} (experimental Pascal, CUDA-core FMA)");
+        } else {
+            crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        }
         let stream = ctx.new_stream()?;
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        let src = device_source(kv_k_mode, kv_v_mode, !pascal && !gemm_fma && (maj, min) < (7, 5), mma_fma);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
+        if dp4a_gemm {
+            crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM enabled", if pascal { "Pascal" } else { "TU11x" });
+        }
         let turing = !int8_mma && (maj, min) >= (7, 5);
-        // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
-        // possibly less (reserve), and shared with the function's static part. Never a constant.
-        let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        // The per-block dynamic shared memory ceiling the driver reports: 48 KiB fixed on Pascal, 96 KiB opt-in on
+        // Volta, possibly less (reserve), and shared with the function's static part. Never a constant.
+        let optin = if pascal { max_optin as usize } else { ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize };
         let mut fns = HashMap::new();
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
@@ -849,9 +879,9 @@ impl Gpu {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
                     .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
             }
-            // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
-            // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
-            let co = if maj < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
+            // The preferred carveout is a Volta/Turing knob (sm_7x): sm_61 has fixed shared memory and sm_80+ keeps
+            // the driver default so its codegen and cache split stay exactly as before (AGENTS.md).
+            let co = if maj == 7 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
             if let Some(p) = co {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
                     .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
@@ -1262,15 +1292,24 @@ impl Gpu {
         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
-        // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
         let cp = self.kv_k_mode == 0 && self.kv_v_mode == 0 && (hd == 128 || (hd == 256 && self.int8_mma));
         let g4 = cp && g == 4 && hd == 128;
         let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
-        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        let gqa_smem = 8 * hd * 4 + cp;
+        // On a 48 KiB device (SM 6.1), fall back to per-head attn_decode if a grouped variant exceeds block smem.
+        let gq_min = if gq_min != i32::MAX
+            && self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize + gqa_smem > self.max_smem as usize
+        {
+            i32::MAX
+        } else {
+            gq_min
+        };
+        // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
+        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, gqa_smem as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(())
     }
@@ -2391,11 +2430,16 @@ impl Backend for Gpu {
         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
         let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        let name = format!("attn_prefill_{hd}");
+        let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
+        anyhow::ensure!(stat + smem as usize <= self.max_smem as usize,
+            "attention prefill: head_dim {hd} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
+            stat + smem as usize, self.max_smem);
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
-        launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+        launch!(self, &name, cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }
@@ -2687,6 +2731,9 @@ impl Backend for Gpu {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pascal_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1609,11 +1609,11 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
+#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
 // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
-// the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
+// the Volta build: the guard keeps the sm_80+ preprocessed source byte-identical and omits mma on sm_61.
 __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -1622,13 +1622,23 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
-#if !STRATA_HIP
+#if !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
 __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
     u32 r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
     return r;
 }
 #endif
+// Pre-Volta (SM 6.x) has no nanosleep.u32 (SM 7.0+): spin for ~ns cycles to avoid hammering PCIe/host-mapped
+// memory while polling a CPU worker mailbox. SM 7.0+ and HIP keep __nanosleep unchanged.
+__device__ __forceinline__ void mailbox_pause(unsigned int ns) {
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    unsigned long long t0 = clock64();
+    while ((unsigned long long)(clock64() - t0) < (unsigned long long)ns) {}
+#else
+    __nanosleep(ns);
+#endif
+}
 
 // act: 0 = store, 1 = y = silu(y) * result (SwiGLU over a gate already in y), 2 = y += result.
 // tiles = null: one dense matrix wd over positions 0 .. nd, tile blockIdx.y = positions BM * blockIdx.y ...
@@ -4355,7 +4365,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                mailbox_pause(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7471,7 +7481,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                mailbox_pause(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7975,7 +7985,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
                     }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
         if (!skip) {
             const u16* qr0 = qs + (warp * 16 + g) * PQ;
             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
@@ -8185,7 +8195,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                     }
                 }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
         if (!skip) {
             u32 p0[FA_BKL], p1[FA_BKL];
 #pragma unroll
@@ -8942,7 +8952,7 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
     unsigned int s = seq[0], spins = 0;
     while (((volatile const unsigned int*)mb)[16] != s) {
-        __nanosleep(64);
+        mailbox_pause(64);
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
