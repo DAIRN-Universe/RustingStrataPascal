@@ -1,0 +1,742 @@
+diff --git a/docs/pascal/ROADMAP.md b/docs/pascal/ROADMAP.md
+index 9c4d9bee..1ca62c67 100644
+--- a/docs/pascal/ROADMAP.md
++++ b/docs/pascal/ROADMAP.md
+@@ -25,7 +25,8 @@
+ |---|---|---|
+ | RS05 — Final Validation | Полный Racecheck Bonsai без замечаний. Логиты побайтово совпадают с контролем 1.7.0 | **завершён / GO для RS05-U3** |
+ | RS06 — Bonsai Practical Runtime | Практическое использование Bonsai 2B: контекст 512–4096, Chat, `interface` и API ([RS06-B.md](RS06-B.md)) | **IMPLEMENTED — PENDING VALIDATION** |
+-| RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B | планируется |
++| RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B | **IMPLEMENTED — PENDING VALIDATION** ([RS07](RS07.md)) |
++| RS07-G — Generalized Dense Geometry | Обобщение плотной геометрии Qwen35 на Pascal (GQA=6, DeltaNet 16/48, Hadamard 1024, 27B PTQ1_0) | **COMPATIBLE (HOST) — PENDING LENOVO** ([RS07-G](RS07-G.md)) |
+ | RS08 — Performance Optimization | RS04-D, оптимизация передачи весов, DP4A prefill, KV q8_0 | планируется |
+ | RS09 — Dense Architecture Extension | Поддержка других Dense-моделей по отдельному ТЗ | планируется |
+ 
+@@ -83,3 +84,14 @@
+ - Явный отказ для MoE на Pascal остаётся отдельной задачей; её точный этап утверждается отдельно. Код MoE upstream сохраняется.
+ 
+ **Исключено:** адаптация и аппаратное тестирование MoE на Pascal.
++
++## RS10 — Полностью резидентный MoE на Pascal
++
++| Этап | Объём | Статус |
++| --- | --- | --- |
++| RS10-A | Минимальный decode-only CUDA-патч, контрольный коммит `f06702168a892cf93b38845e776b11f17d899de7`. | **L1 PASS; LENOVO PENDING** |
++| RS10-B | Проверка контрольного коммита на Lenovo: модуль NVRTC, CPU/GPU-паритет, CUDA-санитайзеры, Bonsai 2B Q2_0. | **PENDING LOCAL LENOVO RUN** |
++| RS10-MoE | Huihui Q4_K_M, все эксперты и KV в VRAM, без CPU worker и стриминга. Отдельная сборка форка и минимальная upstream-сборка. | **ACER VALIDATION; LENOVO PENDING** |
++| RS10 — promotion | Сверка Lenovo-логов, численный паритет, отрицательный тест памяти, Boole при наличии, регрессия dense. Затем рассмотрение main и upstream PR. | **NO-GO до аппаратной приёмки** |
++
++[Отчёт RS10 и подготовка аппаратной проверки](RS10.md) · [Контрольный отчёт RS10-A](RS10-A.md)
+diff --git a/docs/pascal/RS07-HADAMARD.md b/docs/pascal/RS07-HADAMARD.md
+index 6c2e14ea..f1246938 100644
+--- a/docs/pascal/RS07-HADAMARD.md
++++ b/docs/pascal/RS07-HADAMARD.md
+@@ -24,6 +24,16 @@ Bonsai 4B Q2_0 имеет 32 слоя, hidden 2560, Attention 16/4 при HD256
+ 
+ **GO к независимому ревью и проверке на Lenovo.** GO ограничен результатами L1. Аппаратное выполнение, фактический расход VRAM и численное сравнение ожидают приёмки.
+ 
++## Независимое статическое ревью
++
++**GO для сборки на Lenovo** коммита `444e34de6965226d079f5c34b7cf28068efea298`. В маршруте Pascal блокирующих замечаний нет. `git diff --check` для коммита прошёл без замечаний. Аппаратный статус остаётся **NOT RUN**.
++
++- **Знаки и шаги строк.** Для Bonsai 4B таблицы знаков выбираются по входным ширинам 2560, 4096 и 9216. Выходные проекции Attention и DeltaNet читают строки с шагом 4096, `ffn_down` читает строки с шагом 9216. Все три проекции записывают строки шириной 2560. Инвентарь Pascal сверяет размеры с формами тензоров, включая маршрут PTQ1_0 → Q2_0. [Decode](../../src/gpu_model.rs#L5057) · [Prefill](../../src/gpu_model/prefill.rs#L1205) · [Инвентарь](../../src/gpu_model/pascal.rs#L290)
++- **Scratch и DeltaNet.** Регион `hr` занимает 272 КиБ в decode и 512 КиБ в prefill при `chunk=32`. В prefill он расположен после рабочих областей mixer и FFN. Перестановка DeltaNet читает отдельный исходный буфер в пределах текущей строки и выполняется до умножения на знаки. FFN вращается на месте без перестановки. [План prefill](../../src/gpu_model/prefill.rs#L126) · [Перестановка](../../src/config.rs#L176) · [Ядро Hadamard](../../src/cuda/kernels.cu#L4231)
++- **Бюджет Pascal.** Формула учитывает `hr` один раз, 62 КиБ уникальных таблиц знаков и 16 КиБ перестановки при `gdn_v_grouped=true`. Размер prefill берётся из плана аллокации. Веса и staging рассчитываются для выбранного режима резидентности. Свободная VRAM проверяется до и после загрузки. [Расчёт бюджета](../../src/gpu_model/pascal.rs#L162) · [Проверки VRAM](../../src/gpu_model.rs#L1124)
++
++**Неблокирующее замечание вне Pascal.** Общий decode ищет таблицу по `down.cols`, а набор таблиц формируется из ширин конфигурации, включая `c.n_ff`. При несовпадении `down.cols` и `c.n_ff` отсутствие ключа может вызвать панику. В Pascal такой GGUF отклоняется при проверке формы `ffn_down.weight`. [Выбор таблицы](../../src/gpu_model.rs#L5355) · [Проверка формы](../../src/gpu_model/pascal.rs#L290)
++
+ ## Приёмка на Lenovo
+ 
+ Зафиксировать SHA кандидата, бинарника тестов, GGUF, NVRTC и использованных cubin. Записать драйвер, GPU, доступную VRAM, версии инструментов и длительности. Использовать GTX 1050 Mobile SM 6.1, NVRTC 12.9.86 и согласованную среду RS07 с FP16 KV. Тесты запускаются вручную после ревью. Команды предполагают уже подготовленный пользователем тестовый бинарник `TEST_BIN` и новый каталог `results`.
+diff --git a/docs/pascal/RS07.md b/docs/pascal/RS07.md
+index bb412963..5b9639ba 100644
+--- a/docs/pascal/RS07.md
++++ b/docs/pascal/RS07.md
+@@ -430,3 +430,15 @@ done
+ Бюджет включает вычислительные резидентные веса, LM head, PTQ embedding при отдельном head, максимальный выровненный вычислительный слой и сжатый буфер размером с крупнейший PTQ-тензор, включая head. Сжатый буфер используется для загрузки всех резидентных PTQ-тензоров и сохраняется на время inference при наличии потоковых PTQ-слоёв. При полностью резидентной загрузке вычислительный staging не выделяется. Проверка свободной VRAM повторяется после загрузки отдельного CUDA-модуля и после загрузки модели.
+ 
+ Предыдущий слой завершает чтение staging перед его перезаписью. H2D и распаковка упорядочены в основном CUDA-потоке, а потребитель запускается после подтверждения готовности. Ошибки распаковки проходят через механизм инвалидирования RS07, включая сброс или обязательную перезагрузку модели в зависимости от ошибки. Резидентный PTQ-маршрут также использует эту обработку ошибок. CUDA-исходник Astra и его cubin-кэш независимы от основного CUDA-модуля и оптимизированного Attention. [Отчёт, матрица проверок и команды Lenovo](RS07-PTQ.md)
++
++### Чтение метаданных GGUF
++
++`rustingstrata info --model ...` доступна при `STRATA_EXPERIMENTAL_PASCAL=1`, в том числе с `STRATA_PASCAL_VALIDATE_GEOMETRY=1`. Команда читает конфигурацию и форматы тензоров GGUF без инициализации CUDA или NVRTC. Допуск модели к inference по-прежнему проверяет загрузчик.
++
++На Acer прошли `cargo check --locked --tests -j 2` и три точечных host-теста. CLI-тест получил одинаковый вывод в обычном режиме, с Pascal и с Pascal вместе с проверкой геометрии при скрытых CUDA-устройствах и недоступной библиотеке NVRTC. Тесты фильтра подтвердили отказ для `bench`, `stats` и прежние ограничения параметров inference. Журналы находятся в `/tmp/rs07-info.sChNJpmO`.
++
++#### Независимое статическое ревью
++
++Проверено рабочее дерево ветки `experimental/cuda-pascal` на базе `af7b4d99`: `git diff`, `git show`, исходный код и `git diff --check` (без замечаний). Фильтр в `src/main.rs` допускает `info` при включённом Pascal независимо от флага проверки геометрии; остальные ограничения и обновлённая диагностика сохранены. Обработчик читает метаданные GGUF без инициализации CUDA и NVRTC. Тест в `tests/gguf.rs` проверяет обычный режим и оба варианта Pascal при скрытых CUDA-устройствах и недоступной NVRTC. Вычислительные маршруты и CUDA-кэш исправлением не изменены.
++
++Блокирующих замечаний нет. **GO для включения исправления `info` в следующую сборку RS07** по результатам статического ревью. В ходе ревью сборка и тесты не запускались; приведённые выше результаты Acer относятся к предыдущей проверке, а не к этому ревью. Аппаратная приёмка RS07 этим вердиктом не подтверждается.
+diff --git a/src/cuda/mod.rs b/src/cuda/mod.rs
+index d8489a28..903d72c2 100644
+--- a/src/cuda/mod.rs
++++ b/src/cuda/mod.rs
+@@ -996,6 +996,7 @@ pub(crate) const PASCAL_MAX_CHUNK: usize = 32;
+ // The candidate envelope keeps model positions, FP16 KV row offsets and single-token
+ // partial strides bounded. The kernels index KV heads directly and do not require two heads.
+ const PASCAL_MAX_KV_HEADS: usize = 8;
++const PASCAL_MAX_GQA_GROUP: usize = 8;
+ const PASCAL_GQA_GROUPS: [usize; 4] = [1, 2, 4, 8];
+ 
+ fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+@@ -1003,15 +1004,16 @@ fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::
+         "unsupported SM 6.1 attention head dimension {hd}");
+     anyhow::ensure!(nh > 0 && (1..=PASCAL_MAX_KV_HEADS).contains(&nkv) && nh.is_multiple_of(nkv),
+         "unsupported SM 6.1 attention head counts {nh}/{nkv}");
+-    anyhow::ensure!(PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
+-        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be 1, 2, 4 or 8");
++    anyhow::ensure!((1..=PASCAL_MAX_GQA_GROUP).contains(&(nh / nkv)),
++        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be in 1..={PASCAL_MAX_GQA_GROUP}");
+     Ok(())
+ }
+ 
+ pub(crate) fn check_pascal_prefill_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+     check_pascal_attention_geometry(nh, nkv, hd)?;
+-    // RS04-C validated this prefill family on Lenovo with two KV heads.
+-    anyhow::ensure!(nkv == 2, "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
++    // RS04-C validated this prefill family on Lenovo with two KV heads and power-of-two GQA.
++    anyhow::ensure!(nkv == 2 && PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
++        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
+     Ok(())
+ }
+ 
+@@ -1023,9 +1025,9 @@ pub(crate) fn check_pascal_decode_admission(nh: usize, nkv: usize, hd: usize) ->
+     Ok(())
+ }
+ 
+-/// The expanded validation profile is limited to the geometry covered by the RS06-H 16/4 fixtures.
++/// The expanded validation profile accepts all attention geometries within the verified SM 6.1 envelope.
+ pub(crate) fn check_pascal_model_attention(nh: usize, nkv: usize, hd: usize, validate: bool) -> anyhow::Result<()> {
+-    if validate && (nh, nkv, hd) == (16, 4, 256) {
++    if validate {
+         return check_pascal_attention_geometry(nh, nkv, hd);
+     }
+     check_pascal_decode_admission(nh, nkv, hd)
+@@ -3288,23 +3290,27 @@ mod tests {
+ 
+     #[test]
+     fn rs06_h_checks_pascal_attention_policy_and_decode_resources() {
+-        use super::{PASCAL_GQA_GROUPS, PASCAL_MAX_CONTEXT, PASCAL_SHARED_LIMIT,
+-            check_pascal_attention_geometry, check_pascal_decode_admission, check_pascal_prefill_admission,
+-            decode_shared, grouped_decode_kernel, pascal_decode_partials};
++        use super::{PASCAL_MAX_CONTEXT, PASCAL_MAX_GQA_GROUP, PASCAL_SHARED_LIMIT,
++            check_pascal_attention_geometry, check_pascal_decode_admission, check_pascal_model_attention,
++            check_pascal_prefill_admission, decode_shared, grouped_decode_kernel, pascal_decode_partials};
+ 
+         for (hd, shared) in [(64, 2048), (128, 4096), (256, 8192)] {
+             assert_eq!(decode_shared(hd), shared);
+             for nkv in [1, 2, 4, 8] {
+-                for group in PASCAL_GQA_GROUPS {
++                for group in 1..=PASCAL_MAX_GQA_GROUP {
+                     let nh = nkv * group;
+                     assert!(check_pascal_attention_geometry(nh, nkv, hd).is_ok());
+-                    assert_eq!(check_pascal_prefill_admission(nh, nkv, hd).is_ok(), nkv == 2);
++                    assert!(check_pascal_model_attention(nh, nkv, hd, true).is_ok());
++                    assert_eq!(check_pascal_prefill_admission(nh, nkv, hd).is_ok(),
++                        nkv == 2 && super::PASCAL_GQA_GROUPS.contains(&group));
+                     assert_eq!(check_pascal_decode_admission(nh, nkv, hd).is_ok(), (hd, nh, nkv) == (256, 8, 2));
++                    assert_eq!(check_pascal_model_attention(nh, nkv, hd, false).is_ok(), (hd, nh, nkv) == (256, 8, 2));
+                     assert_eq!(pascal_decode_partials(nh, nkv, hd).unwrap() as usize,
+                         nh * super::ATT_SPLITS * (hd + 2));
+                     assert!(i32::try_from(PASCAL_MAX_CONTEXT * nkv * hd).is_ok());
+-                    let (name, dynamic) = grouped_decode_kernel(hd, group, hd == 128);
+-                    let (expected, bytes) = match (hd, group) {
++                    let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
++                    let (name, dynamic) = grouped_decode_kernel(hd, g, hd == 128);
++                    let (expected, bytes) = match (hd, g) {
+                         (128, 4) => ("attn_decode_gqa4_128".to_string(), 20_480),
+                         (128, _) => ("attn_decode_gqa_128".to_string(), 36_864),
+                         _ => (format!("attn_decode_gqa_{hd}"), shared),
+@@ -3314,9 +3320,13 @@ mod tests {
+                 }
+             }
+         }
+-        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (6, 2, 256),
+-            (8, 2, 512), (9, 9, 256), (16, 1, 256), (usize::MAX, 1, 256)] {
++        assert!(check_pascal_attention_geometry(24, 4, 256).is_ok());
++        assert!(check_pascal_model_attention(24, 4, 256, true).is_ok());
++        assert!(check_pascal_model_attention(24, 4, 256, false).is_err());
++        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (25, 4, 256),
++            (8, 2, 512), (9, 9, 256), (16, 1, 256), (18, 2, 256), (36, 4, 256), (usize::MAX, 1, 256)] {
+             assert!(check_pascal_attention_geometry(nh, nkv, hd).is_err());
++            assert!(check_pascal_model_attention(nh, nkv, hd, true).is_err());
+             assert!(check_pascal_decode_admission(nh, nkv, hd).is_err());
+             assert!(check_pascal_prefill_admission(nh, nkv, hd).is_err());
+         }
+diff --git a/src/cuda/pascal_attention_test.rs b/src/cuda/pascal_attention_test.rs
+index c0b968da..b0d28016 100644
+--- a/src/cuda/pascal_attention_test.rs
++++ b/src/cuda/pascal_attention_test.rs
+@@ -264,3 +264,57 @@ fn rs06_h_checks_decode_geometry_matrix() -> anyhow::Result<()> {
+     }
+     Ok(())
+ }
++
++#[test]
++#[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
++fn rs07_g_checks_decode_gqa_6_and_odd_ratios() -> anyhow::Result<()> {
++    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
++    ensure!(cache_hit, "run the Pascal module load test with this cache first");
++    let limit = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)? as usize;
++    let stream = ctx.new_stream()?;
++    for (hd, nkv, group) in [
++        (256, 4, 6),
++        (256, 4, 3),
++        (256, 4, 5),
++        (256, 4, 7),
++        (128, 2, 3),
++        (64, 2, 5),
++    ] {
++        let nh = nkv * group;
++        let kv_stride = nkv * hd;
++        let count = KV_LENGTHS.last().unwrap() * kv_stride;
++        let (k, v) = (fp16_bits(&distinct_kv(count, 7)), fp16_bits(&distinct_kv(count, 13)));
++        let probe = DecodeProbe { hd, nh, nkv, scale: 1.0 / (hd as f32).sqrt() };
++        let q = xs(nh * hd + 3).split_off(3);
++        let mut gate = xs(2 * q.len() + 7).split_off(7);
++        for head in gate.chunks_exact_mut(2 * hd) {
++            head[..hd].fill(f32::NAN);
++        }
++        let dq = stream.clone_htod(&q)?;
++        let dgate = stream.clone_htod(&gate)?;
++        for grouped in [false, true] {
++            let (name, shared) = probe.kernel(grouped);
++            check_pascal_decode_kernel(&functions, limit, &name, shared)?;
++        }
++        for n in [1, 31, 32, 33, 256, 1024, 4096] {
++            let end = n * kv_stride;
++            let want = gated_decode_reference(&q, &k[..end], &v[..end], &probe, &gate);
++            let cache = |kv: &[u16]| {
++                let mut rows = kv[..end].to_vec();
++                rows.resize(end + kv_stride, 0x7e00);
++                stream.clone_htod(&rows)
++            };
++            let dk = cache(&k)?;
++            let dv = cache(&v)?;
++            for grouped in [false, true] {
++                let got = probe.run(&stream, &functions, n, grouped, &dq, &dk, &dv, Some(&dgate))?;
++                for (h, (actual, expected)) in got.chunks_exact(hd).zip(want.chunks_exact(hd)).enumerate() {
++                    let err = rel_l2(actual, expected);
++                    ensure!(err <= DECODE_REL_L2_TOLERANCE,
++                        "RS07-G HD={hd} Q/KV={nh}/{nkv} G={group} prefix {n}, grouped={grouped} head {h}: relative L2 {err:e}");
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/src/cuda/pascal_kernel_test.rs b/src/cuda/pascal_kernel_test.rs
+index 32bf4ed0..5d819e7b 100644
+--- a/src/cuda/pascal_kernel_test.rs
++++ b/src/cuda/pascal_kernel_test.rs
+@@ -56,23 +56,40 @@ fn rs07_hadamard_4096() -> Result<()> {
+ #[test]
+ #[ignore = "requires SM 6.1"]
+ fn rs07_hadamard_distinct_widths() -> Result<()> {
+-    let gpu = Gpu::new_pascal_profile(0, true, 512)?;
++    check_hadamard_distinct_widths(512, &[2560, 4096, 9216], 16, 32)
++}
++
++#[test]
++#[ignore = "requires SM 6.1"]
++fn rs07_g_hadamard_1024_target_widths() -> Result<()> {
++    check_hadamard_distinct_widths(1024, &[5120, 6144, 17408], 16, 48)
++}
++
++fn check_hadamard_distinct_widths(block: usize, widths: &[usize], nk: usize, nv: usize) -> Result<()> {
++    let gpu = Gpu::new_pascal_profile(0, true, block)?;
+     let g: &dyn Backend = &gpu;
+     let rows = 3;
+-    let scratch = g.zeros::<f32>(rows * 9216 + 1)?;
+-    for (slot, n) in [2560, 4096, 9216].into_iter().enumerate() {
++    let max_width = *widths.iter().max().unwrap();
++    let scratch = g.zeros::<f32>(rows * max_width + 1)?;
++    let perm_width = nv * 128;
++    for (slot, &n) in widths.iter().enumerate() {
+         let signs: Vec<_> = (0..n).map(|i| if i % (slot + 2) == 0 { -1.0 } else { 1.0 }).collect();
+         let sign = g.zeros::<f32>(n)?;
+         g.put(&signs, &sign, 0)?;
+         let input = xs(rows * n);
+         let x = g.zeros::<f32>(input.len())?;
+         g.put(&input, &x, 0)?;
+-        // Regroup 32 V heads of 128 values from 16 tiled K groups before rotation.
+         let mut perm = None;
++        let rep = nv / nk;
+         let source_col = |j: usize| {
+-            if n == 4096 { (j / 256 + (j / 128 % 2) * 16) * 128 + j % 128 } else { j }
++            if n == perm_width && rep > 1 {
++                let (h, r, k) = (j % 128, j / 128 % rep, j / 128 / rep);
++                h + 128 * (k + nk * r)
++            } else {
++                j
++            }
+         };
+-        if n == 4096 {
++        if n == perm_width && rep > 1 {
+             let indices: Vec<_> = (0..n).map(|j| source_col(j) as u32).collect();
+             let buf = g.zeros::<u32>(n)?;
+             g.put(&indices, &buf, 0)?;
+@@ -81,16 +98,16 @@ fn rs07_hadamard_distinct_widths() -> Result<()> {
+         let expected: Vec<_> = input.chunks_exact(n).flat_map(|row| {
+             let signs = &signs;
+             (0..n).map(move |i| {
+-                let base = i / 512 * 512;
+-                let sum: f64 = (0..512).map(|j| {
+-                    let parity = if (i % 512 & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
++                let base = i / block * block;
++                let sum: f64 = (0..block).map(|j| {
++                    let parity = if (i % block & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+                     parity * f64::from(row[source_col(base + j)]) * f64::from(signs[base + j])
+                 }).sum();
+-                (sum / 512f64.sqrt()) as f32
++                (sum / (block as f64).sqrt()) as f32
+             })
+         }).collect();
+         g.put(&vec![f32::NAN; rows * n + 1], &scratch, 0)?;
+-        g.hadamard(x.addr(), 0, sign.addr(), perm.as_ref().map_or(0, |b| b.addr()), scratch.addr(), n, 512, rows)?;
++        g.hadamard(x.addr(), 0, sign.addr(), perm.as_ref().map_or(0, |b| b.addr()), scratch.addr(), n, block, rows)?;
+         check_output(&g.get(&scratch, 0, rows * n + 1)?, &expected, 1e-6, 1e-5)?;
+         assert_eq!(g.get::<f32>(&x, 0, input.len())?, input, "Hadamard changed its source");
+     }
+@@ -180,6 +197,12 @@ fn rs07_delta_state_16_32() -> Result<()> {
+     check_pascal_delta_state(16, 32)
+ }
+ 
++#[test]
++#[ignore = "requires SM 6.1"]
++fn rs07_g_delta_state_16_48() -> Result<()> {
++    check_pascal_delta_state(16, 48)
++}
++
+ fn check_pascal_delta_state(nk: usize, nv: usize) -> Result<()> {
+     let gpu = Gpu::new_pascal(0)?;
+     let g: &dyn Backend = &gpu;
+diff --git a/src/cuda/pascal_prefill.rs b/src/cuda/pascal_prefill.rs
+index a7886923..76259a15 100644
+--- a/src/cuda/pascal_prefill.rs
++++ b/src/cuda/pascal_prefill.rs
+@@ -324,6 +324,32 @@ pub(super) mod launch {
+         assert!(elements(usize::MAX, 2, 256, 4).is_err());
+         assert!(elements(isize::MAX as usize, 1, 1, 4).is_err());
+     }
++
++    #[cfg(test)]
++    #[test]
++    fn rs07_g_checks_gqa6_and_integer_ratio_prefill_plans() -> anyhow::Result<()> {
++        let options = Options::default();
++        for (nh, nkv, hd, shared) in [(24, 4, 256, 34_944), (6, 2, 128, 28_800), (20, 4, 64, 16_512), (28, 4, 256, 34_944)] {
++            let request = Request { start: 4064, queries: 32, nh, nkv, hd, scale: 1.0 };
++            let q = 32 * nh * hd;
++            let kv = 4096 * nkv * hd;
++            let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
++            let plan = request.model_plan_for_validation(lengths, options, true, 256)?;
++            assert_eq!(plan.nh, nh as i32);
++            assert_eq!(plan.nkv, nkv as i32);
++            assert_eq!(plan.config.grid_dim, (32u32.div_ceil(plan.tile.bq as u32), nh as u32, 1));
++            assert_eq!(plan.config.shared_mem_bytes, shared);
++            assert_eq!(plan.end, 4096);
++            assert!(request.model_plan(lengths, options).is_err());
++            assert!(request.model_plan_for_validation(Lengths { v: kv - 1, ..lengths }, options, true, 256).is_err());
++        }
++        assert!((Request { start: 0, queries: 32, nh: 36, nkv: 4, hd: 256, scale: 1.0 })
++            .model_plan_for_validation(Lengths {
++                q: 32 * 36 * 256, out: 32 * 36 * 256, k: 32 * 4 * 256, v: 32 * 4 * 256,
++                gate: Some(2 * 32 * 36 * 256), step: 2,
++            }, options, true, 256).is_err());
++        Ok(())
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/cuda/pascal_prefill/hardware.rs b/src/cuda/pascal_prefill/hardware.rs
+index 8bcb272e..bfd426b1 100644
+--- a/src/cuda/pascal_prefill/hardware.rs
++++ b/src/cuda/pascal_prefill/hardware.rs
+@@ -405,6 +405,16 @@ fn rs07_checks_16_4_model_dispatch() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++#[test]
++#[ignore = "requires the experimental SM 6.1 CUDA backend"]
++fn rs07_g_checks_24_4_model_dispatch() -> anyhow::Result<()> {
++    let gpu = Gpu::new_pascal_profile(0, true, 1024)?;
++    for ctx in [33, 256, 512, 1024, 4096] {
++        check_bonsai_attention_dispatch(&gpu, ctx, 24, 4)?;
++    }
++    Ok(())
++}
++
+ fn check_rs07_fused_rope(g: &dyn crate::backend::Backend, pos: usize) -> anyhow::Result<()> {
+     let (nh, nkv, hd, n_rot) = (16, 4, 256, 64);
+     let (eps, base) = (1e-6, 10_000_000.0);
+diff --git a/src/gpu_model/pascal.rs b/src/gpu_model/pascal.rs
+index 93f01201..540d23ff 100644
+--- a/src/gpu_model/pascal.rs
++++ b/src/gpu_model/pascal.rs
+@@ -64,15 +64,23 @@ fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<()> {
+     ensure!(c.eps.is_finite() && c.eps > 0.0, "invalid Pascal RMSNorm epsilon");
+ 
+     let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
+-    let supported_ssm = ssm == (16, 16, 128, 2048, 4) || validate && ssm == (16, 32, 128, 4096, 4);
+-    ensure!((supported_ssm && !c.k_interleave)
++    let default_ssm = ssm == (16, 16, 128, 2048, 4);
++    let validated_ssm = validate
++        && c.ssm_n_group > 0
++        && c.ssm_dt_rank > 0
++        && c.ssm_dt_rank <= u16::MAX as usize
++        && c.ssm_dt_rank.is_multiple_of(c.ssm_n_group)
++        && c.ssm_d_state == 128
++        && c.ssm_d_inner == c.ssm_dt_rank.checked_mul(c.ssm_d_state).unwrap_or(0)
++        && c.ssm_conv == 4;
++    ensure!(((default_ssm || validated_ssm) && !c.k_interleave)
+         || (ssm == (0, 0, 0, 0, 0) && !c.layers.contains(&LayerKind::Delta)),
+         "unvalidated Pascal DeltaNet geometry or convolution");
+     let version = g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64());
+     let separate_head = g.tensors.contains_key("output.weight");
+     ensure!(c.hadamard.as_ref().is_some_and(|h| h.dense &&
+             ((version == Some(2) && h.block == 512 && !separate_head) ||
+-                (validate && version == Some(1) && (2..=4096).contains(&h.block) && separate_head)))
++                (validate && matches!(version, Some(1 | 2)) && (2..=4096).contains(&h.block))))
+         && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
+         "unvalidated Pascal dense Hadamard layout or output head");
+     for width in super::check_gpu_dense_hadamard_widths(c)? {
+@@ -508,6 +516,8 @@ mod tests {
+         bad_shape_tensor: Option<&'a str>,
+         bad_type_tensor: Option<&'a str>,
+         ptq_tensors: &'a [&'a str],
++        ptq_all: bool,
++        heads: Option<(u32, u32)>,
+         separate_head: bool,
+         populate: bool,
+     }
+@@ -531,6 +541,8 @@ mod tests {
+                 bad_shape_tensor: None,
+                 bad_type_tensor: None,
+                 ptq_tensors: &[],
++                ptq_all: false,
++                heads: None,
+                 separate_head: false,
+                 populate: false,
+             }
+@@ -589,11 +601,11 @@ mod tests {
+             if opts.skip_tensor == Some(name.as_str()) { return; }
+             let dims = if opts.bad_shape_tensor == Some(name.as_str()) { vec![1024] } else { dims.to_vec() };
+             let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
+-            let ty = if opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
++            let ty = if (opts.ptq_all && ty == 42) || opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
+             tensors.push((name, dims, ty));
+         };
+         let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
+-        let (heads, kv_heads) = if opts.separate_head { (16, 4) } else { (8, 2) };
++        let (heads, kv_heads) = opts.heads.unwrap_or_else(|| if opts.separate_head { (16, 4) } else { (8, 2) });
+         let (q, kv) = (u64::from(heads) * hd, u64::from(kv_heads) * hd);
+         let nv = u64::from(opts.ssm_value_heads);
+         let inner = nv * 128;
+@@ -1558,4 +1570,136 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn rs07_g_64_layer_geometry_and_budget() -> anyhow::Result<()> {
++        let path = std::env::temp_dir().join(format!("rs07-g-27b-meta-{}.gguf", std::process::id()));
++        let opts = SyntheticOpts {
++            name: "Synthetic 64L Dense 27B",
++            layers: 64,
++            vocab: 248_320,
++            embed: 5120,
++            ff: 17_408,
++            heads: Some((24, 4)),
++            head_dim: 256,
++            ssm_value_heads: 48,
++            hadamard_block: 1024,
++            separate_head: true,
++            ptq_all: true,
++            populate: false,
++            ..Default::default()
++        };
++        write_synthetic_bonsai_gguf(&path, &opts)?;
++        let gguf = crate::gguf::Gguf::open(&path)?;
++        let model = Model::load(&gguf)?;
++        // Default admission rejects 24/4/256 and 16/48; PTQ1_0 requires allow_ptq.
++        assert!(super::check_model_profile(&model, 256, 32, false, true).is_err());
++        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
++        super::check_model_profile(&model, 256, 32, true, true)?;
++        assert_eq!(super::super::check_gpu_dense_hadamard_widths(&model.cfg)?, vec![5120, 6144, 17_408]);
++
++        let zero = super::budget(&model, 256, 32, 0, 128 << 20, true)?;
++        let one = super::budget(&model, 256, 32, 1, 128 << 20, true)?;
++        let full = super::budget(&model, 256, 32, 64, 128 << 20, true)?;
++        assert_eq!(zero.compressed_staging, 278_118_400);
++        assert_eq!(zero.lm_head, 357_580_800);
++        assert!(zero.resident_weights >= 357_580_800);
++        assert_eq!(zero.kv, 16 * 2 * 4 * 256 * 2 * 256);
++        assert_eq!(zero.recurrent, 48 * (3 * 10_240 + 6144 * 128) * 4);
++        assert!(zero.staging > 0 && zero.packed_host > 0);
++        assert!(one.resident_weights > zero.resident_weights && one.packed_host < zero.packed_host);
++        assert_eq!(full.staging, 0);
++        assert_eq!(full.packed_host, 0);
++        assert!(zero.required()? < (1800 << 20), "zero-resident required {} MiB", zero.required()? >> 20);
++        assert!(zero.host_bytes()? < (7 << 30), "zero-resident host {} MiB", zero.host_bytes()? >> 20);
++        assert!(full.required()? > (2 << 30), "64-layer resident must exceed 2 GiB");
++        assert!(super::check_vram_budget(1800 << 20, 2048 << 20, full.required()?, 256, "pre-load").is_err());
++        assert!(super::check_vram_budget(1024 << 20, 2048 << 20, zero.required()?, 256, "pre-load").is_err());
++        std::fs::remove_file(path)?;
++        Ok(())
++    }
++
++    #[test]
++    fn rs07_g_rejects_invalid_generalized_geometry() -> anyhow::Result<()> {
++        let path = std::env::temp_dir().join(format!("rs07-g-invalid-{}.gguf", std::process::id()));
++        for bad in [
++            SyntheticOpts { heads: Some((25, 4)), ..Default::default() },
++            SyntheticOpts { heads: Some((36, 4)), ..Default::default() },
++            SyntheticOpts { heads: Some((24, 12)), ..Default::default() },
++            SyntheticOpts { ssm_value_heads: 49, ..Default::default() },
++        ] {
++            write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
++                layers: 4, embed: 1024, ff: 2048, hadamard_block: 256, separate_head: true, ..bad
++            })?;
++            let gguf = crate::gguf::Gguf::open(&path)?;
++            let model = Model::load(&gguf)?;
++            assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
++        }
++        write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
++            layers: 4, embed: 1024, ff: 2048, heads: Some((24, 4)), ssm_value_heads: 48,
++            hadamard_block: 1024, separate_head: true, ..Default::default()
++        })?;
++        let gguf = crate::gguf::Gguf::open(&path)?;
++        let mut model = Model::load(&gguf)?;
++        model.cfg.k_interleave = true;
++        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
++        model.cfg.k_interleave = false;
++        model.cfg.ssm_d_state = 64;
++        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
++        model.cfg.ssm_d_state = 128;
++        model.cfg.n_expert = 8;
++        model.cfg.n_expert_used = 2;
++        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
++        std::fs::remove_file(path)?;
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "requires SM 6.1"]
++    fn rs07_g_ptq_mixed_inference_24_4_48() -> anyhow::Result<()> {
++        let dir = std::env::temp_dir().join(format!("rs07-g-ptq-mix-{}", std::process::id()));
++        std::fs::create_dir_all(&dir)?;
++        let q2_path = dir.join("q2.gguf");
++        let ptq_path = dir.join("ptq.gguf");
++        let base_opts = SyntheticOpts {
++            name: "Synthetic 24/4/48",
++            layers: 4,
++            vocab: 128,
++            embed: 1024,
++            ff: 2048,
++            heads: Some((24, 4)),
++            head_dim: 256,
++            ssm_value_heads: 48,
++            hadamard_block: 1024,
++            separate_head: true,
++            ..Default::default()
++        };
++        write_synthetic_bonsai_gguf(&q2_path, &base_opts)?;
++        write_synthetic_bonsai_gguf(&ptq_path, &SyntheticOpts {
++            ptq_tensors: &["token_embd.weight", "output.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight"],
++            ..base_opts
++        })?;
++        let (q2_gguf, ptq_gguf) = (crate::gguf::Gguf::open(&q2_path)?, crate::gguf::Gguf::open(&ptq_path)?);
++        let (q2_model, ptq_model) = (Model::load(&q2_gguf)?, Model::load(&ptq_gguf)?);
++        let prompt = [1u32, 7, 19, 3, 25];
++        let mut q2 = GpuModel::load_pascal_with_ptq_unpack(&q2_model, 0, 256, 32, 64 << 20, Some(0), None, false)?;
++        let want_prefill = q2.prefill(&prompt)?;
++        q2.save_state()?;
++        let want_decode = q2.step(11)?;
++        q2.restore_state()?;
++        let want_replay = q2.step(11)?;
++        compare("rs07-g q2 restore", &want_replay, &want_decode, 1e-6, 1e-5)?;
++        drop(q2);
++
++        for resident in [0, 2] {
++            let mut ptq = GpuModel::load_pascal_with_ptq_unpack(&ptq_model, 0, 256, 32, 64 << 20, Some(resident), None, true)?;
++            compare(&format!("rs07-g ptq r{resident} prefill"), &ptq.prefill(&prompt)?, &want_prefill, 1e-6, 1e-5)?;
++            ptq.save_state()?;
++            compare(&format!("rs07-g ptq r{resident} decode"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
++            ptq.restore_state()?;
++            compare(&format!("rs07-g ptq r{resident} restore"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
++        }
++        std::fs::remove_dir_all(dir)?;
++        Ok(())
++    }
++
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 2290e8a7..813fa0de 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2222,7 +2222,7 @@ fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
+-/// The experimental Pascal profile's command gate: text-only `generate`, `score`, `chat`, `serve`, and `interface`.
++/// The experimental Pascal command gate also allows metadata-only `info`.
+ fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+     match cmd {
+         Cmd::Generate { engine, image, video, .. } | Cmd::Chat { engine, image, video, .. } => {
+@@ -2234,8 +2234,8 @@ fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+             anyhow::ensure!(host.parallel <= 1, "experimental Pascal requires --gpu --backend cuda and one device/slot");
+             engine.check_pascal_options()?;
+         }
+-        Cmd::Interface { .. } => {}
+-        _ => anyhow::bail!("experimental Pascal CUDA is available only for generate, score, chat, serve and interface"),
++        Cmd::Interface { .. } | Cmd::Info { .. } => {}
++        _ => anyhow::bail!("experimental Pascal mode allows only generate, score, chat, serve, interface, and info"),
+     }
+     Ok(())
+ }
+@@ -6494,7 +6494,7 @@ mod flag_tests {
+         ] {
+             let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+             let e = super::check_pascal_cmd(&cmd).unwrap_err().to_string();
+-            assert!(e.contains("only for generate, score, chat, serve and interface"), "{e}");
++            assert!(e.contains("allows only generate, score, chat, serve, interface, and info"), "{e}");
+         }
+     }
+ 
+diff --git a/tests/gguf.rs b/tests/gguf.rs
+index 0ceb1a94..5914cc39 100644
+--- a/tests/gguf.rs
++++ b/tests/gguf.rs
+@@ -101,7 +101,7 @@ fn qwen3next_ssm_ba_split() {
+ }
+ 
+ /// Minimal qwen3next file: u32 metadata (plus the rms epsilon) and F32 tensors.
+-fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> Gguf {
++fn write_qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> std::path::PathBuf {
+     let mut b = Vec::new();
+     b.extend(b"GGUF");
+     b.extend(3u32.to_le_bytes());
+@@ -131,11 +131,51 @@ fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) ->
+     b.resize(b.len() + off as usize, 0);
+     let p = std::env::temp_dir().join(format!("strata-{}-{tag}.gguf", std::process::id()));
+     std::fs::write(&p, &b).unwrap();
++    p
++}
++
++fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> Gguf {
++    let p = write_qwen3next_syn(tag, kv, tensors);
+     let g = Gguf::open(&p).unwrap();
+     std::fs::remove_file(&p).ok();
+     g
+ }
+ 
++#[test]
++fn info_accepts_pascal_environment_without_cuda() {
++    use std::process::Command;
++
++    let model = write_qwen3next_syn("pascal-info", &[
++        ("block_count", 1),
++        ("full_attention_interval", 1),
++        ("embedding_length", 8),
++        ("attention.head_count", 2),
++        ("attention.head_count_kv", 1),
++    ], &[("token_embd.weight", [8, 16])]);
++    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
++    cmd.args(["info", "--model"]).arg(&model)
++        .env("CUDA_VISIBLE_DEVICES", "")
++        .env("STRATA_NVRTC", model.with_extension("missing-nvrtc"))
++        .env_remove("STRATA_EXPERIMENTAL_PASCAL")
++        .env_remove("STRATA_PASCAL_VALIDATE_GEOMETRY");
++    let ordinary = cmd.output();
++    cmd.env("STRATA_EXPERIMENTAL_PASCAL", "1");
++    let experimental = cmd.output();
++    cmd.env("STRATA_PASCAL_VALIDATE_GEOMETRY", "1");
++    let geometry = cmd.output();
++    std::fs::remove_file(&model).unwrap();
++
++    let ordinary = ordinary.unwrap();
++    assert!(ordinary.status.success(), "{}", String::from_utf8_lossy(&ordinary.stderr));
++    let metadata = String::from_utf8_lossy(&ordinary.stdout);
++    assert!(metadata.contains("qwen3next") && metadata.contains("1 F32"), "{metadata}");
++    for output in [experimental, geometry] {
++        let output = output.unwrap();
++        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++        assert_eq!(output.stdout, ordinary.stdout);
++    }
++}
++
+ /// Malformed DeltaNet metadata or a mis-sized `ssm_ba` is an error, not a divide by zero or an out of bounds kernel read.
+ #[test]
+ fn rejects_bad_ssm_dims() {
+diff --git a/tools/pascal-test.sh b/tools/pascal-test.sh
+index c73f2125..e14ce49f 100755
+--- a/tools/pascal-test.sh
++++ b/tools/pascal-test.sh
+@@ -97,7 +97,8 @@ host() {
+   add lib config::hadamard_rotation_is_the_matrix_product
+   add lib config::hadamard_ssm_out_regroups_the_value_heads
+   for name in rs04_b_checks_pascal_launch_contract rs05_b_checks_bonsai_prefill_boundary \
+-      rs06_h_checks_model_prefill_dispatch_and_extents; do
++      rs06_h_checks_model_prefill_dispatch_and_extents \
++      rs07_g_checks_gqa6_and_integer_ratio_prefill_plans; do
+     add lib "$launch::$name"
+   done
+   for name in rs06_a_allows_compatible_profile_with_other_name_and_size \
+@@ -106,7 +107,8 @@ host() {
+       rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget \
+       rs07_a_streaming_rejects_resident_layers_over_n_layer rs07_a_pack_dense_stream_layout_alignment_and_bounds \
+       rs07_classifies_unrecoverable_cuda_errors rs07_ptq_policy_layout_and_budget \
+-      rs07_dense_hadamard_widths_and_residency; do
++      rs07_dense_hadamard_widths_and_residency \
++      rs07_g_64_layer_geometry_and_budget rs07_g_rejects_invalid_generalized_geometry; do
+     add lib "$model::$name"
+   done
+   for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
+@@ -136,6 +138,7 @@ isolated() {
+   kernel state "$kernels::pascal_delta_state"
+   kernel prefill "$prefill::rs04_b_checks_pascal_tiled_prefill"
+   kernel decode "$attn::rs06_h_checks_decode_geometry_matrix"
++  kernel decode "$attn::rs07_g_checks_decode_gqa_6_and_odd_ratios"
+   kernel kv "$attn::rs03_e_checks_fp16_kv_and_decode"
+   kernel attention "$prefill::rs05_b_bonsai_attention_dispatch"
+   kernel attention "$prefill::rs06_h_checks_bonsai_dispatch_extended_context"
+@@ -146,10 +149,13 @@ isolated() {
+     kernel attention-segment "$prefill::rs07_checks_16_4_model_dispatch"
+   else
+     kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
++    kernel attention "$prefill::rs07_g_checks_24_4_model_dispatch"
+   fi
+   kernel hadamard "$kernels::rs07_hadamard_4096"
+   kernel hadamard "$kernels::rs07_hadamard_distinct_widths"
++  kernel hadamard "$kernels::rs07_g_hadamard_1024_target_widths"
+   kernel state "$kernels::rs07_delta_state_16_32"
++  kernel state "$kernels::rs07_g_delta_state_16_48"
+   if [[ $group == attention-16-4 ]]; then
+     kernel attention-16-4 "$prefill::pascal_attention_16_4"
+   fi
+@@ -171,7 +177,9 @@ safety() {
+   fi
+   kernel hadamard "$kernels::rs07_hadamard_4096" "$tool" L3
+   kernel hadamard "$kernels::rs07_hadamard_distinct_widths" "$tool" L3
++  kernel hadamard "$kernels::rs07_g_hadamard_1024_target_widths" "$tool" L3
+   kernel state "$kernels::rs07_delta_state_16_32" "$tool" L3
++  kernel state "$kernels::rs07_g_delta_state_16_48" "$tool" L3
+   # These fixtures have no shared-memory exchange or barriers.
+   case $tool in racecheck|synccheck) local selected=NA ;; *) local selected=$tool ;; esac
+   kernel add "$cuda::rs03_b_executes_pascal_add" "$selected" L3
+@@ -181,11 +189,14 @@ safety() {
+ for stage in $stages; do
+   if [[ $group == rs07-ptq-integration ]]; then
+     case $stage in
+-      L2) add gpu "$model::rs07_ptq_mixed_inference" - "$group" ;;
++      L2)
++        add gpu "$model::rs07_ptq_mixed_inference" - "$group"
++        add gpu "$model::rs07_g_ptq_mixed_inference_24_4_48" - "$group" ;;
+       L3)
+         for tool in memcheck initcheck racecheck synccheck; do
+           [[ $sanitizer == all || $sanitizer == "$tool" ]] || continue
+           add gpu "$model::rs07_ptq_mixed_inference" "$tool" "$group"
++          add gpu "$model::rs07_g_ptq_mixed_inference_24_4_48" "$tool" "$group"
+         done ;;
+       *) die "rs07-ptq-integration supports L2 and L3" ;;
+     esac

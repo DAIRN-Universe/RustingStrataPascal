@@ -1,0 +1,620 @@
+diff --git a/src/cuda/kernels.cu b/src/cuda/kernels.cu
+index d538b0f6..f71126cb 100644
+--- a/src/cuda/kernels.cu
++++ b/src/cuda/kernels.cu
+@@ -1609,11 +1609,11 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
+                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+ #endif
+ }
+-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
++#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
+ // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
+ // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
+ // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
+-// the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
++// the Volta build: the guard keeps the sm_80+ preprocessed source byte-identical and omits mma on sm_61.
+ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
+     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+@@ -1622,13 +1622,23 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
+ }
+ #endif
+ __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
+-#if !STRATA_HIP
++#if !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+ __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
+     u32 r;
+     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+     return r;
+ }
+ #endif
++// Pre-Volta (SM 6.x) has no nanosleep.u32 (SM 7.0+): spin for ~ns cycles to avoid hammering PCIe/host-mapped
++// memory while polling a CPU worker mailbox. SM 7.0+ and HIP keep __nanosleep unchanged.
++__device__ __forceinline__ void mailbox_pause(unsigned int ns) {
++#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
++    unsigned long long t0 = clock64();
++    while ((unsigned long long)(clock64() - t0) < (unsigned long long)ns) {}
++#else
++    __nanosleep(ns);
++#endif
++}
+ 
+ // act: 0 = store, 1 = y = silu(y) * result (SwiGLU over a gate already in y), 2 = y += result.
+ // tiles = null: one dense matrix wd over positions 0 .. nd, tile blockIdx.y = positions BM * blockIdx.y ...
+@@ -4355,7 +4365,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
+         if (m) {
+             unsigned int spins = 0;
+             while (((volatile const unsigned int*)mb)[16] != seq) {
+-                __nanosleep(100);
++                mailbox_pause(100);
+                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
+             }
+             __threadfence_system();
+@@ -7471,7 +7481,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
+         if (m) {
+             unsigned int spins = 0;
+             while (((volatile const unsigned int*)mb)[16] != seq) {
+-                __nanosleep(100);
++                mailbox_pause(100);
+                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
+             }
+             __threadfence_system();
+@@ -7975,7 +7985,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
+                     }
+         }
+-#elif MMA_FMA && !STRATA_HIP
++#elif MMA_FMA && !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+         if (!skip) {
+             const u16* qr0 = qs + (warp * 16 + g) * PQ;
+             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
+@@ -8185,7 +8195,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+                     }
+                 }
+         }
+-#elif MMA_FMA && !STRATA_HIP
++#elif MMA_FMA && !STRATA_HIP && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+         if (!skip) {
+             u32 p0[FA_BKL], p1[FA_BKL];
+ #pragma unroll
+@@ -8942,7 +8952,7 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
+ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
+     unsigned int s = seq[0], spins = 0;
+     while (((volatile const unsigned int*)mb)[16] != s) {
+-        __nanosleep(64);
++        mailbox_pause(64);
+         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
+     }
+     __threadfence_system();
+diff --git a/src/cuda/mod.rs b/src/cuda/mod.rs
+index dc1c7c29..6786f951 100644
+--- a/src/cuda/mod.rs
++++ b/src/cuda/mod.rs
+@@ -467,21 +467,39 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
+ pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
+ 
+ /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
+-/// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
+-/// `invalid value for --gpu-architecture` from being the first thing the user sees.
++/// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 or sm_61 device must be compiled by NVRTC 12.x;
++/// saying it here keeps NVRTC's own `invalid value for --gpu-architecture` from being the first thing the user sees.
+ fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
+-    (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
+-        "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x",
+-        nvrtc.0, nvrtc.1, cc.0, cc.1))
++    if cc < (7, 5) && nvrtc.0 >= 13 {
++        return Some(format!(
++            "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) and older support; install toolkit/NVRTC 12.x",
++            nvrtc.0, nvrtc.1, cc.0, cc.1));
++    }
++    if cc == (6, 1) && nvrtc.0 < 12 {
++        return Some(format!(
++            "NVRTC {}.{} is too old for experimental Pascal (sm_61): install toolkit/NVRTC 12.x",
++            nvrtc.0, nvrtc.1));
++    }
++    None
++}
++
++/// Explicit opt-in for experimental NVIDIA Pascal (SM 6.1) CUDA support.
++pub fn pascal_requested() -> bool {
++    std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1")
+ }
+ 
+-/// The user-facing error for a device older than Volta, `None` for sm_70 and newer. The kernels need sm_70
+-/// instructions (`__nanosleep`, `mma`): without this check NVRTC fails deep in the source on Pascal (sm_6x) and older
+-/// (`identifier "__nanosleep" is undefined`). Checked before anything is compiled.
++/// The user-facing error for a device older than Volta, `None` for sm_70 and newer (and for sm_61 when opted in).
++/// Without `STRATA_EXPERIMENTAL_PASCAL=1`, Pascal and older cards are rejected before anything is compiled.
++#[cfg(test)]
+ fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
++    min_arch_error_with(name, cc, false)
++}
++
++fn min_arch_error_with(name: &str, cc: (i32, i32), pascal_opt_in: bool) -> Option<String> {
++    if pascal_opt_in && cc == (6, 1) { return None; }
+     (cc < (7, 0)).then(|| format!(
+         "{name} is sm_{}{}: the CUDA backend requires sm_70 or newer (Volta, Turing, Ampere and later); \
+-         Pascal and older cards have no tensor cores and are not supported",
++         Pascal and older cards have no tensor cores and are not supported (set STRATA_EXPERIMENTAL_PASCAL=1 for experimental sm_61)",
+         cc.0, cc.1))
+ }
+ 
+@@ -568,7 +586,7 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
+ /// it is attempted, instead of the whole module failing to load.
+ fn dyn_shmem_optin(need: usize, stat: usize, optin: usize) -> Option<usize> {
+     const DEFAULT: usize = 48 << 10;
+-    (need > DEFAULT).then(|| need.min(optin.saturating_sub(stat)))
++    (optin > DEFAULT && need > DEFAULT).then(|| need.min(optin.saturating_sub(stat)))
+ }
+ 
+ /// `STRATA_SMEM_CARVEOUT`: the default `off` leaves the driver default, which the M2-T3 window measured as the
+@@ -811,29 +829,41 @@ impl Gpu {
+         let ctx = CudaContext::new(device).context("CUDA init")?;
+         unsafe { ctx.disable_event_tracking() };
+         let (maj, min) = ctx.compute_capability()?;
++        let name = ctx.name().unwrap_or_default();
++        let pascal = pascal_requested() && (maj, min) == (6, 1);
+         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
+-        if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
++        if let Some(msg) = min_arch_error_with(&name, (maj, min), pascal_requested()) {
+             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
+         }
+         let int8_mma = maj >= 8;
+-        let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+-            .unwrap_or(48 << 10).max(48 << 10) as u32;
++        let max_optin = if pascal {
++            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
++                .unwrap_or(48 << 10) as u32
++        } else {
++            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
++                .unwrap_or(48 << 10).max(48 << 10) as u32
++        };
+         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
+         let gemm_fma = gemm_fma();
+-        let name = ctx.name().unwrap_or_default();
+-        let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
+-        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
+-        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
++        let mma_fma = pascal || turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
++        let fma_path = if (maj, min) >= (7, 5) || pascal { mma_fma } else { gemm_fma };  // the branch actually compiled
++        if pascal {
++            crate::say!("cuda device {device}: {name}, {arch} (experimental Pascal, CUDA-core FMA)");
++        } else {
++            crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
++        }
+         let stream = ctx.new_stream()?;
+-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
++        let src = device_source(kv_k_mode, kv_v_mode, !pascal && !gemm_fma && (maj, min) < (7, 5), mma_fma);
+         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
+         let i8_gemm = int8_gemm_arch((maj, min));
+         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+-        if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
++        if dp4a_gemm {
++            crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM enabled", if pascal { "Pascal" } else { "TU11x" });
++        }
+         let turing = !int8_mma && (maj, min) >= (7, 5);
+-        // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
+-        // possibly less (reserve), and shared with the function's static part. Never a constant.
+-        let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
++        // The per-block dynamic shared memory ceiling the driver reports: 48 KiB fixed on Pascal, 96 KiB opt-in on
++        // Volta, possibly less (reserve), and shared with the function's static part. Never a constant.
++        let optin = if pascal { max_optin as usize } else { ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize };
+         let mut fns = HashMap::new();
+         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
+         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
+@@ -849,9 +879,9 @@ impl Gpu {
+                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
+                     .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
+             }
+-            // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
+-            // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
+-            let co = if maj < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
++            // The preferred carveout is a Volta/Turing knob (sm_7x): sm_61 has fixed shared memory and sm_80+ keeps
++            // the driver default so its codegen and cache split stay exactly as before (AGENTS.md).
++            let co = if maj == 7 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
+             if let Some(p) = co {
+                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
+                     .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
+@@ -1262,15 +1292,24 @@ impl Gpu {
+         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
+         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
+-        // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
+-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
+         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
+         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
+         let cp = self.kv_k_mode == 0 && self.kv_v_mode == 0 && (hd == 128 || (hd == 256 && self.int8_mma));
+         let g4 = cp && g == 4 && hd == 128;
+         let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
+-        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
++        let gqa_smem = 8 * hd * 4 + cp;
++        // On a 48 KiB device (SM 6.1), fall back to per-head attn_decode if a grouped variant exceeds block smem.
++        let gq_min = if gq_min != i32::MAX
++            && self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize + gqa_smem > self.max_smem as usize
++        {
++            i32::MAX
++        } else {
++            gq_min
++        };
++        // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
++        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
++        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, gqa_smem as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
+         Ok(())
+     }
+@@ -2391,11 +2430,16 @@ impl Backend for Gpu {
+         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
+         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
+         let smem = attn_prefill_smem_bk(hd, bk) as u32;
++        let name = format!("attn_prefill_{hd}");
++        let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
++        anyhow::ensure!(stat + smem as usize <= self.max_smem as usize,
++            "attention prefill: head_dim {hd} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
++            stat + smem as usize, self.max_smem);
+         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
+         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
+         // launch so one process (and the kernel test) can compare both.
+         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
+-        launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
++        launch!(self, &name, cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
+         Ok(())
+     }
+@@ -2688,6 +2732,9 @@ impl Backend for Gpu {
+     }
+ }
+ 
++#[cfg(test)]
++mod pascal_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/cuda/pascal_tests.rs b/src/cuda/pascal_tests.rs
+new file mode 100644
+index 00000000..7a48ed5c
+--- /dev/null
++++ b/src/cuda/pascal_tests.rs
+@@ -0,0 +1,341 @@
++use super::{Gpu, arch_support_error, attn_prefill_smem, device_source, dyn_shmem_optin, kernel_names_with, min_arch_error_with, nvrtc};
++use crate::backend::{ATT_SPLITS, Backend};
++use crate::cpu_worker::{DONE, IDS, Mailbox, REQ};
++use crate::gpu_model::GpuModel;
++use crate::model::{Model, State};
++use crate::quant::GgmlType;
++use crate::weights::Tensor;
++use anyhow::{Context, ensure};
++use half::f16;
++use std::sync::atomic::{Ordering, fence};
++
++const PASCAL_SMEM: usize = 48 << 10;
++
++#[test]
++fn pascal_arch_and_nvrtc_policy() {
++    for cc in [(5, 2), (6, 0), (6, 1), (6, 2)] {
++        assert!(min_arch_error_with("Pascal", cc, false).is_some());
++    }
++    assert!(min_arch_error_with("GTX 1050", (6, 1), true).is_none());
++    for cc in [(5, 2), (6, 0), (6, 2)] {
++        assert!(min_arch_error_with("Pre-Volta", cc, true).is_some());
++    }
++    for cc in [(7, 0), (7, 5), (8, 0), (9, 0)] {
++        assert!(min_arch_error_with("Modern", cc, false).is_none());
++        assert!(min_arch_error_with("Modern", cc, true).is_none());
++    }
++
++    assert!(arch_support_error((6, 1), (11, 8)).is_some());
++    assert!(arch_support_error((6, 1), (12, 4)).is_none());
++    assert!(arch_support_error((6, 1), (13, 0)).is_some());
++
++    let f16_src = device_source(0, 0, false, true);
++    assert!(f16_src.starts_with("#define MMA_FMA 1\n"));
++    assert!(f16_src.contains("#define GEMM_TC 0\n"));
++    assert!(f16_src.contains("#define K_MODE 0\n"));
++    let q8_src = device_source(1, 1, false, true);
++    assert!(q8_src.contains("#define K_MODE 1\n") && q8_src.contains("#define V_MODE 1\n"));
++
++    let names = kernel_names_with(false, true);
++    assert!(names.iter().any(|n| n == "gemmi_q4_k"));
++    assert!(names.iter().any(|n| n == "gemmis_q4_k"));
++}
++
++#[test]
++fn pascal_shared_memory_policy() {
++    assert_eq!(dyn_shmem_optin(72704, 0, PASCAL_SMEM), None);
++    assert_eq!(dyn_shmem_optin(usize::MAX, 2112, PASCAL_SMEM), None);
++    assert!(attn_prefill_smem(64) <= PASCAL_SMEM);
++    assert!(attn_prefill_smem(128) <= PASCAL_SMEM);
++    assert!(attn_prefill_smem(256) > PASCAL_SMEM);
++}
++
++#[test]
++#[ignore = "requires NVRTC 12.x installed on host (no GPU needed)"]
++fn pascal_nvrtc_compiles_sm61() -> anyhow::Result<()> {
++    let ver = nvrtc::version().context("NVRTC library not found")?;
++    ensure!(ver.0 == 12, "NVRTC 12.x required for sm_61, found {}.{}", ver.0, ver.1);
++    for (k_mode, v_mode) in [(0, 0), (1, 1)] {
++        let src = device_source(k_mode, v_mode, false, true);
++        let cubin = nvrtc::cubin(&src, "sm_61")?;
++        ensure!(!cubin.is_empty(), "empty sm_61 cubin for kv=({k_mode},{v_mode})");
++        eprintln!("NVRTC {}.{} compiled sm_61 cubin for kv=({k_mode},{v_mode}): {} bytes", ver.0, ver.1, cubin.len());
++    }
++    Ok(())
++}
++
++fn values(n: usize, offset: usize) -> Vec<f32> {
++    (offset..offset + n).map(|i| ((i * 67 % 257) as f32 - 128.0) / 128.0).collect()
++}
++
++fn compare(actual: &[f32], expected: &[f32], tolerance: f64) -> anyhow::Result<()> {
++    ensure!(actual.len() == expected.len() && !actual.is_empty());
++    ensure!(actual.iter().chain(expected).all(|v| v.is_finite()));
++    let error: f64 = actual.iter().zip(expected).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum();
++    let norm: f64 = expected.iter().map(|&v| f64::from(v).powi(2)).sum();
++    let relative = (error / norm.max(1e-30)).sqrt();
++    eprintln!("relative L2 {relative:.6e}");
++    ensure!(relative <= tolerance, "relative L2 {relative:.6e} exceeds {tolerance:.6e}");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_loads_module_and_host_mailbox() -> anyhow::Result<()> {
++    let gpu = Gpu::new(0)?;
++    assert_eq!(gpu.max_smem as usize, PASCAL_SMEM);
++    assert!(!gpu.int8_mma);
++    let (mb_buf, mb_host) = gpu.host_mailbox(64)?;
++    assert!(mb_buf.addr() != 0 && !mb_host.is_null());
++    let shared = gpu.share()?;
++    assert_eq!(shared.name(), "cuda");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_dp4a_gemv_and_gemm_match_cpu() -> anyhow::Result<()> {
++    let gpu = Gpu::new(0)?;
++    let backend: &dyn Backend = &gpu;
++    let (rows, cols) = (64, 512);
++    let input = values(cols, 7);
++    let rounded: Vec<f32> = input.chunks_exact(32).flat_map(|group| {
++        let max = group.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
++        group.iter().map(move |x| (x * (127.0 / max)).round_ties_even() * (max / 127.0))
++    }).collect();
++    let x = backend.zeros::<f32>(cols)?;
++    backend.put(&input, &x, 0)?;
++
++    for ty in [GgmlType::Q2_0, GgmlType::Q4K, GgmlType::Q6K] {
++        let data: Vec<u8> = (0..rows * cols / ty.block_elems()).flat_map(|index| {
++            let mut block: Vec<u8> = (0..ty.block_bytes()).map(|i| ((index * 19 + i * 31 + index / 7) % 256) as u8).collect();
++            let scale = f16::from_f32(0.004 + (index % 11) as f32 * 0.0005).to_le_bytes();
++            match ty {
++                GgmlType::Q2_0 => block[0..2].copy_from_slice(&scale),
++                GgmlType::Q4K => {
++                    block[0..2].copy_from_slice(&scale);
++                    block[2..4].copy_from_slice(&f16::from_f32(0.002).to_le_bytes());
++                }
++                GgmlType::Q6K => {
++                    let tail = block.len() - 2;
++                    block[tail..].copy_from_slice(&scale);
++                }
++                _ => unreachable!(),
++            }
++            block
++        }).collect();
++        let tensor = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
++        let mut expected = vec![0.0; rows];
++        tensor.matvec(&rounded, &mut expected);
++        let weights = gpu.upload(&tensor)?;
++        let y = backend.zeros::<f32>(rows)?;
++        gpu.gemv(&weights, x.addr(), y.addr())?;
++        compare(&backend.get::<f32>(&y, 0, rows)?, &expected, 1e-4)?;
++
++        // Also validate batched prefill GEMM (nt = 4) on SM 6.1.
++        let nt = 4;
++        let x4: Vec<f32> = (0..nt).flat_map(|_| input.iter().copied()).collect();
++        let dx4 = backend.zeros::<f32>(nt * cols)?;
++        backend.put(&x4, &dx4, 0)?;
++        let dy4 = backend.zeros::<f32>(nt * rows)?;
++        backend.gemm_dense(&weights, nt, dx4.addr(), cols, dy4.addr(), rows, 0)?;
++        let got4 = backend.get::<f32>(&dy4, 0, nt * rows)?;
++        for t in 0..nt {
++            compare(&got4[t * rows..(t + 1) * rows], &expected, 2e-3)?;
++        }
++    }
++    Ok(())
++}
++
++fn causal_attention(q: &[f32], k: &[u16], v: &[u16], nh: usize, nkv: usize, hd: usize, rows: usize) -> Vec<f32> {
++    let stride = nkv * hd;
++    let scale = 1.0 / (hd as f64).sqrt();
++    let half = |bits| f64::from(f16::from_bits(bits).to_f32());
++    let mut result = Vec::with_capacity(q.len());
++    for (h, qh) in q.chunks_exact(hd).enumerate() {
++        let kv_head = h / (nh / nkv) * hd;
++        let logits: Vec<f64> = (0..rows).map(|r| {
++            let start = r * stride + kv_head;
++            qh.iter().zip(&k[start..start + hd]).map(|(&a, &b)| f64::from(a) * half(b)).sum::<f64>() * scale
++        }).collect();
++        let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
++        let prob: Vec<f64> = logits.iter().map(|&v| (v - max).exp()).collect();
++        let denom: f64 = prob.iter().sum();
++        result.extend((0..hd).map(|d| {
++            let value: f64 = prob.iter().enumerate().map(|(r, &p)| p * half(v[r * stride + kv_head + d])).sum();
++            (value / denom) as f32
++        }));
++    }
++    result
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_kv_decode_gqa_and_prefill_match_cpu() -> anyhow::Result<()> {
++    let gpu = Gpu::new(0)?;
++    let backend: &dyn Backend = &gpu;
++    for (nh, nkv, hd) in [(16, 8, 128), (8, 2, 256)] {
++        let stride = nkv * hd;
++        let rows = 64;
++        let k = values(rows * stride, 12);
++        let v = values(rows * stride, 25);
++        let kh: Vec<u16> = k.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
++        let vh: Vec<u16> = v.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
++        let kc = backend.zeros::<u16>(rows * stride)?;
++        let vc = backend.zeros::<u16>(rows * stride)?;
++        let src_k = backend.zeros::<f32>(stride)?;
++        let src_v = backend.zeros::<f32>(stride)?;
++        let step = backend.zeros::<i32>(2)?;
++        backend.put(&kh, &kc, 0)?;
++        backend.put(&vh, &vc, 0)?;
++        let q = values(nh * hd, 19);
++        let dq = backend.zeros::<f32>(q.len())?;
++        let out = backend.zeros::<f32>(q.len())?;
++        let part = backend.zeros::<f32>(nh * ATT_SPLITS * (hd + 2))?;
++        backend.put(&q, &dq, 0)?;
++        let last = rows - 1;
++        backend.put(&k[last * stride..(last + 1) * stride], &src_k, 0)?;
++        backend.put(&v[last * stride..(last + 1) * stride], &src_v, 0)?;
++        backend.put(&[last as i32, 0], &step, 0)?;
++        gpu.kv_store(src_k.addr(), src_v.addr(), kc.addr(), vc.addr(), stride, 1, step.addr(), hd)?;
++
++        let expected = causal_attention(&q, &kh, &vh, nh, nkv, hd, rows);
++        let scale = 1.0 / (hd as f32).sqrt();
++        for gq_min in [i32::MAX, 0] {
++            gpu.attn_decode_gq(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), part.addr(),
++                step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, 0)?;
++            compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 1e-4)?;
++        }
++
++        // Batched prefill attention: hd=128 fits 48 KiB; hd=256 must fail cleanly with shared-memory error.
++        let pf_res = backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), 1, nh, nkv, hd, scale, 0, 0, 0, 0);
++        if hd == 128 {
++            pf_res?;
++            compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 2e-3)?;
++        } else {
++            ensure!(pf_res.is_err(), "attn_prefill_256 should be rejected on 48 KiB SM 6.1");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_moe_mailbox_coherence_matches_cpu() -> anyhow::Result<()> {
++    let gpu = Gpu::new(0)?;
++    let backend: &dyn Backend = &gpu;
++    let (n, n_exp, k) = (128, 4, 2);
++    let layout = Mailbox::new(k, n);
++    let (mb_buf, mb_host) = backend.host_mailbox(layout.stride)?;
++    let seq = 7u32;
++
++    let logits = backend.zeros::<f32>(n_exp)?;
++    let table = backend.zeros::<i32>(n_exp)?;
++    let ids = backend.zeros::<i32>(k)?;
++    let wts = backend.zeros::<f32>(k)?;
++    let slots = backend.zeros::<i32>(k)?;
++    let wh = backend.zeros::<f32>(k)?;
++    let h = backend.zeros::<f32>(n)?;
++    let ye = backend.zeros::<f32>(k * n)?;
++    let x = backend.zeros::<f32>(n)?;
++    let step = backend.zeros::<i32>(2)?;
++
++    let h_vals = values(n, 5);
++    let x_init = vec![0.5_f32; n];
++    let ye_vals = values(k * n, 13);
++    // Expert 1 is resident (slot 0); expert 2 misses (-1 -> CPU worker).
++    backend.put(&[0.1_f32, 3.0, 2.0, -1.0], &logits, 0)?;
++    backend.put(&[-1_i32, 0, -1, -1], &table, 0)?;
++    backend.put(&h_vals, &h, 0)?;
++    backend.put(&ye_vals, &ye, 0)?;
++    backend.put(&x_init, &x, 0)?;
++    backend.put(&[0_i32, seq as i32], &step, 0)?;
++
++    let host_addr = mb_host as usize;
++    let h_off = layout.h;
++    let y_off = layout.y;
++    let worker = std::thread::spawn(move || -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
++        let at = |o: usize| (host_addr + 4 * o) as *mut u32;
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        while unsafe { at(REQ).read_volatile() } != seq {
++            if std::time::Instant::now() > deadline {
++                anyhow::bail!("timed out waiting for GPU mailbox REQ");
++            }
++            std::hint::spin_loop();
++        }
++        fence(Ordering::SeqCst);
++        let routed_ids: Vec<u32> = (0..k).map(|j| unsafe { at(IDS + j).read_volatile() }).collect();
++        let routed_wts: Vec<f32> = (0..k).map(|j| f32::from_bits(unsafe { at(IDS + k + j).read_volatile() })).collect();
++        let routed_slots: Vec<i32> = (0..k).map(|j| unsafe { at(IDS + 2 * k + j).read_volatile() as i32 }).collect();
++        ensure!(routed_slots.contains(&-1), "expected a missed expert slot (-1)");
++        let mut cpu_out = vec![0.0_f32; n];
++        for i in 0..n {
++            let hi = f32::from_bits(unsafe { at(h_off + i).read_volatile() });
++            // Simulate CPU expert result: weighted 2.0 * h[i] for every missed slot.
++            let mut sum = 0.0_f32;
++            for j in 0..k {
++                if routed_slots[j] == -1 { sum += routed_wts[j] * (2.0 * hi); }
++            }
++            cpu_out[i] = sum;
++            unsafe { at(y_off + i).write_volatile(sum.to_bits()) };
++        }
++        fence(Ordering::SeqCst);
++        unsafe { at(DONE).write_volatile(seq) };
++        Ok((routed_ids, routed_wts))
++    });
++
++    backend.moe_route(logits.addr(), n_exp, k, 1.0, table.addr(), ids.addr(), wts.addr(), slots.addr(),
++        wh.addr(), h.addr(), mb_buf.addr(), n, h_off, step.addr(), 1, 0, false, 0, 0)?;
++    backend.moe_combine(x.addr(), ye.addr(), wh.addr(), k, 0, 0, mb_buf.addr(), y_off, step.addr(), slots.addr(), n, 1)?;
++    let got = backend.get::<f32>(&x, 0, n)?;
++    let (routed_ids, routed_wts) = worker.join().expect("worker thread panicked")?;
++    assert_eq!(routed_ids, vec![1, 2]);
++    let expected: Vec<f32> = (0..n).map(|i| x_init[i] + routed_wts[0] * ye_vals[i] + routed_wts[1] * 2.0 * h_vals[i]).collect();
++    compare(&got, &expected, 1e-5)?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x, SM 6.1 hardware and RS11_GGUF"]
++fn pascal_model_parity() -> anyhow::Result<()> {
++    let path = std::env::var_os("RS11_GGUF").context("set RS11_GGUF to a verified GGUF model")?;
++    let chunk: usize = std::env::var("RS11_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
++    let margin_mb: usize = std::env::var("RS11_VRAM_MARGIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
++    let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
++    let model = Model::load(&gguf)?;
++    let gpu_dev = Gpu::new(0)?;
++    let mut gpu = GpuModel::load(&model, Box::new(gpu_dev), 256, chunk, margin_mb << 20, 0)?;
++    let mut cpu = State::new(&model.cfg);
++
++    let prompt: Vec<u32> = (33..=48).collect();
++    let actual = gpu.prefill(&prompt)?;
++    let mut expected = Vec::new();
++    for &t in &prompt { expected = model.step(&mut cpu, t); }
++    compare(&actual, &expected, 0.05)?;
++
++    for token in [50, 51, 52, 53] {
++        let actual = gpu.step(token)?;
++        let expected = model.step(&mut cpu, token);
++        compare(&actual, &expected, 0.05)?;
++    }
++
++    if let Some(cache) = gpu.cache.as_ref() {
++        eprintln!(
++            "MoE residency: {}/{} experts ({} GPU bytes), hits={}, misses={}, mb_writes={}, mb_reads={}, cpu_ms={:.2}",
++            cache.resident_count(), cache.total_experts(), cache.slot_bytes_total(),
++            gpu.hits, gpu.misses, gpu.mailbox_writes.get(), gpu.mailbox_reads.get(),
++            gpu.cpu_time.as_secs_f64() * 1e3
++        );
++        if std::env::var("STRATA_EXPERT_MB").as_deref() == Ok("0") {
++            ensure!(cache.resident_count() == 0 && gpu.misses > 0 && gpu.mailbox_writes.get() > 0,
++                "STRATA_EXPERT_MB=0 did not execute experts on CPU via mailbox");
++        } else if cache.fully_resident() {
++            ensure!(gpu.misses == 0 && gpu.mailbox_writes.get() == 0 && gpu.mailbox_reads.get() == 0,
++                "fully resident MoE should use the zero-mailbox fast path");
++        } else {
++            ensure!(cache.resident_count() > 0 && cache.resident_count() < cache.total_experts(),
++                "expected partial expert residency");
++        }
++    }
++    Ok(())
++}

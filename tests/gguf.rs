@@ -101,7 +101,7 @@ fn qwen3next_ssm_ba_split() {
 }
 
 /// Minimal qwen3next file: u32 metadata (plus the rms epsilon) and F32 tensors.
-fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> Gguf {
+fn write_qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> std::path::PathBuf {
     let mut b = Vec::new();
     b.extend(b"GGUF");
     b.extend(3u32.to_le_bytes());
@@ -131,9 +131,49 @@ fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) ->
     b.resize(b.len() + off as usize, 0);
     let p = std::env::temp_dir().join(format!("strata-{}-{tag}.gguf", std::process::id()));
     std::fs::write(&p, &b).unwrap();
+    p
+}
+
+fn qwen3next_syn(tag: &str, kv: &[(&str, u32)], tensors: &[(&str, [u64; 2])]) -> Gguf {
+    let p = write_qwen3next_syn(tag, kv, tensors);
     let g = Gguf::open(&p).unwrap();
     std::fs::remove_file(&p).ok();
     g
+}
+
+#[test]
+fn info_accepts_pascal_environment_without_cuda() {
+    use std::process::Command;
+
+    let model = write_qwen3next_syn("pascal-info", &[
+        ("block_count", 1),
+        ("full_attention_interval", 1),
+        ("embedding_length", 8),
+        ("attention.head_count", 2),
+        ("attention.head_count_kv", 1),
+    ], &[("token_embd.weight", [8, 16])]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+    cmd.args(["info", "--model"]).arg(&model)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("STRATA_NVRTC", model.with_extension("missing-nvrtc"))
+        .env_remove("STRATA_EXPERIMENTAL_PASCAL")
+        .env_remove("STRATA_PASCAL_VALIDATE_GEOMETRY");
+    let ordinary = cmd.output();
+    cmd.env("STRATA_EXPERIMENTAL_PASCAL", "1");
+    let experimental = cmd.output();
+    cmd.env("STRATA_PASCAL_VALIDATE_GEOMETRY", "1");
+    let geometry = cmd.output();
+    std::fs::remove_file(&model).unwrap();
+
+    let ordinary = ordinary.unwrap();
+    assert!(ordinary.status.success(), "{}", String::from_utf8_lossy(&ordinary.stderr));
+    let metadata = String::from_utf8_lossy(&ordinary.stdout);
+    assert!(metadata.contains("qwen3next") && metadata.contains("1 F32"), "{metadata}");
+    for output in [experimental, geometry] {
+        let output = output.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, ordinary.stdout);
+    }
 }
 
 /// Malformed DeltaNet metadata or a mis-sized `ssm_ba` is an error, not a divide by zero or an out of bounds kernel read.

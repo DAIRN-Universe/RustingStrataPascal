@@ -324,6 +324,32 @@ pub(super) mod launch {
         assert!(elements(usize::MAX, 2, 256, 4).is_err());
         assert!(elements(isize::MAX as usize, 1, 1, 4).is_err());
     }
+
+    #[cfg(test)]
+    #[test]
+    fn rs07_g_checks_gqa6_and_integer_ratio_prefill_plans() -> anyhow::Result<()> {
+        let options = Options::default();
+        for (nh, nkv, hd, shared) in [(24, 4, 256, 34_944), (6, 2, 128, 28_800), (20, 4, 64, 16_512), (28, 4, 256, 34_944)] {
+            let request = Request { start: 4064, queries: 32, nh, nkv, hd, scale: 1.0 };
+            let q = 32 * nh * hd;
+            let kv = 4096 * nkv * hd;
+            let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
+            let plan = request.model_plan_for_validation(lengths, options, true, 256)?;
+            assert_eq!(plan.nh, nh as i32);
+            assert_eq!(plan.nkv, nkv as i32);
+            assert_eq!(plan.config.grid_dim, (32u32.div_ceil(plan.tile.bq as u32), nh as u32, 1));
+            assert_eq!(plan.config.shared_mem_bytes, shared);
+            assert_eq!(plan.end, 4096);
+            assert!(request.model_plan(lengths, options).is_err());
+            assert!(request.model_plan_for_validation(Lengths { v: kv - 1, ..lengths }, options, true, 256).is_err());
+        }
+        assert!((Request { start: 0, queries: 32, nh: 36, nkv: 4, hd: 256, scale: 1.0 })
+            .model_plan_for_validation(Lengths {
+                q: 32 * 36 * 256, out: 32 * 36 * 256, k: 32 * 4 * 256, v: 32 * 4 * 256,
+                gate: Some(2 * 32 * 36 * 256), step: 2,
+            }, options, true, 256).is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -2222,7 +2222,7 @@ fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The experimental Pascal profile's command gate: text-only `generate`, `score`, `chat`, `serve`, and `interface`.
+/// The experimental Pascal command gate also allows metadata-only `info`.
 fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Generate { engine, image, video, .. } | Cmd::Chat { engine, image, video, .. } => {
@@ -2234,8 +2234,8 @@ fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.parallel <= 1, "experimental Pascal requires --gpu --backend cuda and one device/slot");
             engine.check_pascal_options()?;
         }
-        Cmd::Interface { .. } => {}
-        _ => anyhow::bail!("experimental Pascal CUDA is available only for generate, score, chat, serve and interface"),
+        Cmd::Interface { .. } | Cmd::Info { .. } => {}
+        _ => anyhow::bail!("experimental Pascal mode allows only generate, score, chat, serve, interface, and info"),
     }
     Ok(())
 }
@@ -6494,7 +6494,7 @@ mod flag_tests {
         ] {
             let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
             let e = super::check_pascal_cmd(&cmd).unwrap_err().to_string();
-            assert!(e.contains("only for generate, score, chat, serve and interface"), "{e}");
+            assert!(e.contains("allows only generate, score, chat, serve, interface, and info"), "{e}");
         }
     }
 

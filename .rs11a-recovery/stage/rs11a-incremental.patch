@@ -1,0 +1,301 @@
+diff --git a/src/cuda/kernels.cu b/src/cuda/kernels.cu
+index f71126cb..cf23cad3 100644
+--- a/src/cuda/kernels.cu
++++ b/src/cuda/kernels.cu
+@@ -7762,12 +7762,20 @@ extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride,
+ #define FA_BK_DEFAULT FA_BK
+ // Turing's 64 KB shared memory cannot hold the HD = 256 tile at 32 keys either: 16 fit (the kernel keeps the same
+ // 64 queries a block and four warps). The HIP build has the same 64 KB a workgroup, and its score staging tile comes
+-// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile.
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
++// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile. Pascal's 48 KB shared memory fits HD = 256 at
++// 32 queries (two warps, 64 threads) and 16 keys (35,328 B dynamic, 128 B static; +2,048 B for TurboQuant V_MODE >= 4).
++// --llama-numerics (LLAMA_Q8) uses attn_prefill_llama (128 threads, >48 KB at HD = 256) and keeps the 64/128 geometry.
++#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700 && !STRATA_HIP && !LLAMA_Q8)
++#define FA_BQ_FOR(HD) ((HD) == 256 ? 32 : FA_BQ)
++#define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
++#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
++#define FA_BQ_FOR(HD) FA_BQ
+ #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
+ #else
++#define FA_BQ_FOR(HD) FA_BQ
+ #define FA_BK_FOR(HD) FA_BK_DEFAULT
+ #endif
++#define FA_THREADS_FOR(HD) ((FA_BQ_FOR(HD) / 16) * 32)
+ #ifndef FA_BK
+ #define FA_BK 32
+ #endif
+@@ -7782,13 +7790,16 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
+                                                const float* sink, int win, int ts) {
+     constexpr int PQ = HD + 8;
++    constexpr int FA_BQL = FA_BQ_FOR(HD);
+     constexpr int FA_BKL = FA_BK_FOR(HD);
++    constexpr int FA_WARPS = FA_BQL / 16;
++    constexpr int FA_THREADS = FA_WARPS * 32;
+ #if V_MODE >= 4
+     // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
+-    __shared__ float tro[2][4][128];
++    __shared__ float tro[2][FA_WARPS][128];
+ #endif
+     extern __shared__ __align__(16) u16 fa_sm[];
+-    u16 *qs = fa_sm, *ks = qs + FA_BQ * PQ, *vs = ks + FA_BKL * PQ;
++    u16 *qs = fa_sm, *ks = qs + FA_BQL * PQ, *vs = ks + FA_BKL * PQ;
+ #if __CUDA_ARCH__ < 800 && GEMM_TC
+     // Volta only: warp-private P tile for the PV A fragments (see the staging in the PV step below). Appended after
+     // `vs` so the qs/ks/vs offsets above do not move; FA_BQ * (FA_BKL + 8) halves = 5120 B.
+@@ -7800,13 +7811,13 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+     // sit after `vs` so the qs/ks/vs offsets do not move; `hip::Gpu::attn_prefill_m` adds the f32 tile to the block's
+     // dynamic shared memory (FA_BQ * (FA_BKL + 8) floats: 10 KiB at 32 keys, 6 KiB at 16).
+     u16* ps = vs + FA_BKL * PQ;
+-    float* st = (float*)(ps + FA_BQ * (FA_BKL + 8));
++    float* st = (float*)(ps + FA_BQL * (FA_BKL + 8));
+ #endif
+     // The last query tiles see the most keys: start them first so the short ones fill the tail.
+-    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQ, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
++    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQL, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
+     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+     int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8;  // ldmatrix row / column offsets of this lane
+-    for (int i = tid; i < FA_BQ * HD / 4; i += 128) {
++    for (int i = tid; i < FA_BQL * HD / 4; i += FA_THREADS) {
+         int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
+         float4 v = q0 + r < T ? *(const float4*)(q + (size_t)(q0 + r) * nh * HD + h * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+ #if K_MODE >= 4
+@@ -7814,7 +7825,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+ #endif
+         *(uint2*)(qs + r * PQ + c) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
+     }
+-    int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
++    int last = pos0 + min(q0 + FA_BQL, T) - 1;  // last key any query of the tile sees
+     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
+     float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+ #if V_MODE >= 4
+@@ -7827,7 +7838,8 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+     float (&o2)[2][HD / 32][8] = reinterpret_cast<float (&)[2][HD / 32][8]>(o);
+     float mT[2][2] = {{-INFINITY, -INFINITY}, {-INFINITY, -INFINITY}}, lT[2][2] = {};
+ #endif
+-    constexpr int N = FA_BKL * HD / 8 / 128;
++    static_assert((FA_BKL * HD) % (8 * FA_THREADS) == 0, "K/V tile must divide evenly across block threads");
++    constexpr int N = FA_BKL * HD / 8 / FA_THREADS;
+ #if K_MODE == 0 && V_MODE == 0
+     // f16: copy the V tile while the scores use K, and the next K tile while the sums use V (one block per SM,
+     // so nothing else hides the loads); cp.async on sm_80+, a blocking copy at the same program point on sm_70.
+@@ -7835,7 +7847,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+     auto ld = [&](int k0, u16* dst, const u16* src) {
+ #pragma unroll
+         for (int n = 0; n < N; n++) {
+-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
++            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+             cp_async16(dst + r * PQ + c, src + (size_t)min(k0 + r, last) * kvd + kvh * HD + c, k0 + r <= last);
+         }
+         cp_async_commit();
+@@ -7892,13 +7904,13 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
+         uint4 kv[N], vv[N];
+ #pragma unroll
+         for (int n = 0; n < N; n++) {
+-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
++            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+             size_t off = (size_t)min(k0 + r, last) * kvd + kvh * HD + c;
+             ldkv<K_MODE, 8, TQ_KBITS>(kc, off, HD, (unsigned*)&kv[n]); ldkv<V_MODE, 8, TQ_VBITS>(vc, off, HD, (unsigned*)&vv[n]);
+         }
+ #pragma unroll
+         for (int n = 0; n < N; n++) {
+-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
++            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+             uint4 z = make_uint4(0, 0, 0, 0);
+             *(uint4*)(ks + r * PQ + c) = k0 + r <= last ? kv[n] : z;
+             *(uint4*)(vs + r * PQ + c) = k0 + r <= last ? vv[n] : z;
+@@ -8512,7 +8524,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
+     }
+ }
+ #define DEF_FA(HD) \
+-    extern "C" __global__ void __launch_bounds__(128) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
++    extern "C" __global__ void __launch_bounds__(FA_THREADS_FOR(HD)) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
+             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
+             const float* sink, int win, int ts) { \
+         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
+diff --git a/src/cuda/mod.rs b/src/cuda/mod.rs
+index 6786f951..3c15523a 100644
+--- a/src/cuda/mod.rs
++++ b/src/cuda/mod.rs
+@@ -176,6 +176,8 @@ pub struct Gpu {
+     pub int8_mma: bool,
+     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
+     turing: bool,
++    /// Experimental Pascal (sm_61, 48 KB fixed shared memory per block): uses 32-query / 16-key tiles (64 threads) for head_dim 256 prefill attention.
++    pascal: bool,
+     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
+     max_smem: u32,
+     /// `argmax_rows` partials, AMAX_PARTS per row.
+@@ -433,10 +435,27 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
+ /// knows the `qs/ks/vs/ps` layout; both `dyn_shmem_need` and `attn_prefill_m` call it.
+ fn attn_prefill_smem(hd: usize) -> usize { attn_prefill_smem_bk(hd, FA_BK) }
+ 
++/// `attn_prefill_smem` for a query tile of `bq` rows and K/V tile depth of `bk` keys.
++pub(crate) const fn attn_prefill_smem_bq_bk(hd: usize, bq: usize, bk: usize) -> usize {
++    let pq = hd + ATTN_SMEM_PAD;
++    2 * (bq + 2 * bk) * pq + 2 * bq * (bk + ATTN_SMEM_PAD)
++}
++
+ /// `attn_prefill_smem` for a K/V tile depth of `bk` keys (16 on Turing at head_dim 256, else `FA_BK`).
+ pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
+-    let pq = hd + ATTN_SMEM_PAD;
+-    2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
++    attn_prefill_smem_bq_bk(hd, FA_BQ, bk)
++}
++
++/// Host launch geometry `(bq, bk, threads, dynamic_smem)` for `attn_prefill_{hd}`, matching `FA_BQ_FOR`, `FA_BK_FOR`,
++/// and `FA_THREADS_FOR` in `kernels.cu`.
++pub(crate) const fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
++    if pascal && hd == 256 && !llama {
++        (32, 16, 64, attn_prefill_smem_bq_bk(256, 32, 16))
++    } else if turing && hd == 256 {
++        (FA_BQ, 16, 128, attn_prefill_smem_bk(256, 16))
++    } else {
++        (FA_BQ, FA_BK, 128, attn_prefill_smem_bk(hd, FA_BK))
++    }
+ }
+ 
+ /// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
+@@ -872,8 +891,14 @@ impl Gpu {
+             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
+             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
+             let need = dyn_shmem_need(&n);
+-            // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
+-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
++            // Turing (64 KB shared memory) runs head_dim 256 prefill attention at 16 keys; Pascal (48 KB, default
++            // numerics) runs it at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
++            let need = match need {
++                Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
++                    Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
++                }
++                x => x,
++            };
+             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
+             if let Some(v) = set {
+                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
+@@ -905,7 +930,7 @@ impl Gpu {
+         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
+         let done = ctx.new_event(None)?;
+         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
++        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         Ok(g)
+     }
+@@ -1574,6 +1599,7 @@ impl Backend for Gpu {
+             kv_v_mode: self.kv_v_mode,
+             int8_mma: self.int8_mma,
+             turing: self.turing,
++            pascal: self.pascal,
+             max_smem: self.max_smem,
+             am,
+             tk_part: Default::default(),
+@@ -2427,19 +2453,18 @@ impl Backend for Gpu {
+ 
+     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+-        // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
+-        let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
+-        let smem = attn_prefill_smem_bk(hd, bk) as u32;
++        let llama = llama_numerics();
++        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
+         let name = format!("attn_prefill_{hd}");
+         let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
+-        anyhow::ensure!(stat + smem as usize <= self.max_smem as usize,
+-            "attention prefill: head_dim {hd} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
+-            stat + smem as usize, self.max_smem);
++        anyhow::ensure!(stat + smem <= self.max_smem as usize,
++            "attention prefill: head_dim {hd}{} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
++            if llama { " (--llama-numerics)" } else { "" }, stat + smem, self.max_smem);
+         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
+         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
+         // launch so one process (and the kernel test) can compare both.
+         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
+-        launch!(self, &name, cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
++        launch!(self, &name, cfg((t.div_ceil(bq) as u32, nh as u32), threads, smem as u32),
+             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
+         Ok(())
+     }
+diff --git a/src/cuda/pascal_tests.rs b/src/cuda/pascal_tests.rs
+index 7a48ed5c..d75dfd9e 100644
+--- a/src/cuda/pascal_tests.rs
++++ b/src/cuda/pascal_tests.rs
+@@ -1,4 +1,4 @@
+-use super::{Gpu, arch_support_error, attn_prefill_smem, device_source, dyn_shmem_optin, kernel_names_with, min_arch_error_with, nvrtc};
++use super::{Gpu, arch_support_error, attn_prefill_geom, attn_prefill_smem, device_source, dyn_shmem_optin, kernel_names_with, min_arch_error_with, nvrtc};
+ use crate::backend::{ATT_SPLITS, Backend};
+ use crate::cpu_worker::{DONE, IDS, Mailbox, REQ};
+ use crate::gpu_model::GpuModel;
+@@ -45,9 +45,19 @@ fn pascal_arch_and_nvrtc_policy() {
+ fn pascal_shared_memory_policy() {
+     assert_eq!(dyn_shmem_optin(72704, 0, PASCAL_SMEM), None);
+     assert_eq!(dyn_shmem_optin(usize::MAX, 2112, PASCAL_SMEM), None);
++    // Pascal default numerics: HD=64, HD=128, and adapted HD=256 (32x16, 64 threads) all fit within 48 KiB.
++    assert_eq!(attn_prefill_geom(64, true, false, false), (64, 32, 128, 23552));
++    assert_eq!(attn_prefill_geom(128, true, false, false), (64, 32, 128, 39936));
++    assert_eq!(attn_prefill_geom(256, true, false, false), (32, 16, 64, 35328));
++    assert!(attn_prefill_geom(256, true, false, false).3 + 128 + 2048 <= PASCAL_SMEM);
++    // Pascal --llama-numerics keeps 128-thread geometry and exceeds 48 KiB at HD=256 (explicitly rejected).
++    assert_eq!(attn_prefill_geom(256, true, false, true), (64, 32, 128, 72704));
++    assert!(attn_prefill_geom(256, true, false, true).3 > PASCAL_SMEM);
++    // SM 7.0+ geometries remain unchanged.
++    assert_eq!(attn_prefill_geom(256, false, true, false), (64, 16, 128, 53760));
++    assert_eq!(attn_prefill_geom(256, false, false, false), (64, 32, 128, 72704));
+     assert!(attn_prefill_smem(64) <= PASCAL_SMEM);
+     assert!(attn_prefill_smem(128) <= PASCAL_SMEM);
+-    assert!(attn_prefill_smem(256) > PASCAL_SMEM);
+ }
+ 
+ #[test]
+@@ -207,13 +217,43 @@ fn pascal_kv_decode_gqa_and_prefill_match_cpu() -> anyhow::Result<()> {
+             compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 1e-4)?;
+         }
+ 
+-        // Batched prefill attention: hd=128 fits 48 KiB; hd=256 must fail cleanly with shared-memory error.
+-        let pf_res = backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), 1, nh, nkv, hd, scale, 0, 0, 0, 0);
+-        if hd == 128 {
+-            pf_res?;
+-            compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 2e-3)?;
+-        } else {
+-            ensure!(pf_res.is_err(), "attn_prefill_256 should be rejected on 48 KiB SM 6.1");
++        // Batched prefill attention: both hd=128 and adapted hd=256 (32x16, 64 threads) fit 48 KiB on SM 6.1.
++        backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), 1, nh, nkv, hd, scale, 0, 0, 0, 0)?;
++        compare(&backend.get::<f32>(&out, 0, q.len())?, &expected, 2e-3)?;
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires STRATA_EXPERIMENTAL_PASCAL=1, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_hd256_batched_prefill_boundaries() -> anyhow::Result<()> {
++    let gpu = Gpu::new(0)?;
++    let backend: &dyn Backend = &gpu;
++    let (nh, nkv, hd) = (8, 2, 256);
++    let stride = nkv * hd;
++    let scale = 1.0 / (hd as f32).sqrt();
++    let max_pos = 128;
++    let k = values(max_pos * stride, 11);
++    let v = values(max_pos * stride, 29);
++    let kh: Vec<u16> = k.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
++    let vh: Vec<u16> = v.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
++    let kc = backend.zeros::<u16>(max_pos * stride)?;
++    let vc = backend.zeros::<u16>(max_pos * stride)?;
++    backend.put(&kh, &kc, 0)?;
++    backend.put(&vh, &vc, 0)?;
++    let step = backend.zeros::<i32>(2)?;
++
++    for (pos0, nt) in [(0, 1), (0, 15), (0, 16), (0, 17), (0, 31), (0, 32), (0, 33), (0, 64), (19, 49)] {
++        let q = values(nt * nh * hd, 7 + pos0);
++        let dq = backend.zeros::<f32>(q.len())?;
++        let out = backend.zeros::<f32>(q.len())?;
++        backend.put(&q, &dq, 0)?;
++        backend.put(&[pos0 as i32, 0], &step, 0)?;
++        backend.attn_prefill_m(dq.addr(), kc.addr(), vc.addr(), 0, out.addr(), step.addr(), nt, nh, nkv, hd, scale, 0, 0, 0, 0)?;
++        let got = backend.get::<f32>(&out, 0, q.len())?;
++        for t in 0..nt {
++            let expected = causal_attention(&q[t * nh * hd..(t + 1) * nh * hd], &kh, &vh, nh, nkv, hd, pos0 + t + 1);
++            compare(&got[t * nh * hd..(t + 1) * nh * hd], &expected, 2e-3)?;
+         }
+     }
+     Ok(())

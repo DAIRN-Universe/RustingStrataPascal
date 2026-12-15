@@ -64,15 +64,23 @@ fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<()> {
     ensure!(c.eps.is_finite() && c.eps > 0.0, "invalid Pascal RMSNorm epsilon");
 
     let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
-    let supported_ssm = ssm == (16, 16, 128, 2048, 4) || validate && ssm == (16, 32, 128, 4096, 4);
-    ensure!((supported_ssm && !c.k_interleave)
+    let default_ssm = ssm == (16, 16, 128, 2048, 4);
+    let validated_ssm = validate
+        && c.ssm_n_group > 0
+        && c.ssm_dt_rank > 0
+        && c.ssm_dt_rank <= u16::MAX as usize
+        && c.ssm_dt_rank.is_multiple_of(c.ssm_n_group)
+        && c.ssm_d_state == 128
+        && c.ssm_d_inner == c.ssm_dt_rank.checked_mul(c.ssm_d_state).unwrap_or(0)
+        && c.ssm_conv == 4;
+    ensure!(((default_ssm || validated_ssm) && !c.k_interleave)
         || (ssm == (0, 0, 0, 0, 0) && !c.layers.contains(&LayerKind::Delta)),
         "unvalidated Pascal DeltaNet geometry or convolution");
     let version = g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64());
     let separate_head = g.tensors.contains_key("output.weight");
     ensure!(c.hadamard.as_ref().is_some_and(|h| h.dense &&
             ((version == Some(2) && h.block == 512 && !separate_head) ||
-                (validate && version == Some(1) && (2..=4096).contains(&h.block) && separate_head)))
+                (validate && matches!(version, Some(1 | 2)) && (2..=4096).contains(&h.block))))
         && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
         "unvalidated Pascal dense Hadamard layout or output head");
     for width in super::check_gpu_dense_hadamard_widths(c)? {
@@ -508,6 +516,8 @@ mod tests {
         bad_shape_tensor: Option<&'a str>,
         bad_type_tensor: Option<&'a str>,
         ptq_tensors: &'a [&'a str],
+        ptq_all: bool,
+        heads: Option<(u32, u32)>,
         separate_head: bool,
         populate: bool,
     }
@@ -531,6 +541,8 @@ mod tests {
                 bad_shape_tensor: None,
                 bad_type_tensor: None,
                 ptq_tensors: &[],
+                ptq_all: false,
+                heads: None,
                 separate_head: false,
                 populate: false,
             }
@@ -589,11 +601,11 @@ mod tests {
             if opts.skip_tensor == Some(name.as_str()) { return; }
             let dims = if opts.bad_shape_tensor == Some(name.as_str()) { vec![1024] } else { dims.to_vec() };
             let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
-            let ty = if opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
+            let ty = if (opts.ptq_all && ty == 42) || opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
             tensors.push((name, dims, ty));
         };
         let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
-        let (heads, kv_heads) = if opts.separate_head { (16, 4) } else { (8, 2) };
+        let (heads, kv_heads) = opts.heads.unwrap_or_else(|| if opts.separate_head { (16, 4) } else { (8, 2) });
         let (q, kv) = (u64::from(heads) * hd, u64::from(kv_heads) * hd);
         let nv = u64::from(opts.ssm_value_heads);
         let inner = nv * 128;
@@ -1555,6 +1567,138 @@ mod tests {
         assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ReloadRequired);
         assert!(gpu.reset().unwrap_err().to_string().contains("reload the model"));
         assert!(gpu.step(next).unwrap_err().to_string().contains("reload the model"));
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_g_64_layer_geometry_and_budget() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("rs07-g-27b-meta-{}.gguf", std::process::id()));
+        let opts = SyntheticOpts {
+            name: "Synthetic 64L Dense 27B",
+            layers: 64,
+            vocab: 248_320,
+            embed: 5120,
+            ff: 17_408,
+            heads: Some((24, 4)),
+            head_dim: 256,
+            ssm_value_heads: 48,
+            hadamard_block: 1024,
+            separate_head: true,
+            ptq_all: true,
+            populate: false,
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        // Default admission rejects 24/4/256 and 16/48; PTQ1_0 requires allow_ptq.
+        assert!(super::check_model_profile(&model, 256, 32, false, true).is_err());
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        super::check_model_profile(&model, 256, 32, true, true)?;
+        assert_eq!(super::super::check_gpu_dense_hadamard_widths(&model.cfg)?, vec![5120, 6144, 17_408]);
+
+        let zero = super::budget(&model, 256, 32, 0, 128 << 20, true)?;
+        let one = super::budget(&model, 256, 32, 1, 128 << 20, true)?;
+        let full = super::budget(&model, 256, 32, 64, 128 << 20, true)?;
+        assert_eq!(zero.compressed_staging, 278_118_400);
+        assert_eq!(zero.lm_head, 357_580_800);
+        assert!(zero.resident_weights >= 357_580_800);
+        assert_eq!(zero.kv, 16 * 2 * 4 * 256 * 2 * 256);
+        assert_eq!(zero.recurrent, 48 * (3 * 10_240 + 6144 * 128) * 4);
+        assert!(zero.staging > 0 && zero.packed_host > 0);
+        assert!(one.resident_weights > zero.resident_weights && one.packed_host < zero.packed_host);
+        assert_eq!(full.staging, 0);
+        assert_eq!(full.packed_host, 0);
+        assert!(zero.required()? < (1800 << 20), "zero-resident required {} MiB", zero.required()? >> 20);
+        assert!(zero.host_bytes()? < (7 << 30), "zero-resident host {} MiB", zero.host_bytes()? >> 20);
+        assert!(full.required()? > (2 << 30), "64-layer resident must exceed 2 GiB");
+        assert!(super::check_vram_budget(1800 << 20, 2048 << 20, full.required()?, 256, "pre-load").is_err());
+        assert!(super::check_vram_budget(1024 << 20, 2048 << 20, zero.required()?, 256, "pre-load").is_err());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_g_rejects_invalid_generalized_geometry() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("rs07-g-invalid-{}.gguf", std::process::id()));
+        for bad in [
+            SyntheticOpts { heads: Some((25, 4)), ..Default::default() },
+            SyntheticOpts { heads: Some((36, 4)), ..Default::default() },
+            SyntheticOpts { heads: Some((24, 12)), ..Default::default() },
+            SyntheticOpts { ssm_value_heads: 49, ..Default::default() },
+        ] {
+            write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
+                layers: 4, embed: 1024, ff: 2048, hadamard_block: 256, separate_head: true, ..bad
+            })?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let model = Model::load(&gguf)?;
+            assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        }
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts {
+            layers: 4, embed: 1024, ff: 2048, heads: Some((24, 4)), ssm_value_heads: 48,
+            hadamard_block: 1024, separate_head: true, ..Default::default()
+        })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let mut model = Model::load(&gguf)?;
+        model.cfg.k_interleave = true;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        model.cfg.k_interleave = false;
+        model.cfg.ssm_d_state = 64;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        model.cfg.ssm_d_state = 128;
+        model.cfg.n_expert = 8;
+        model.cfg.n_expert_used = 2;
+        assert!(super::check_model_profile(&model, 256, 32, true, false).is_err());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM 6.1"]
+    fn rs07_g_ptq_mixed_inference_24_4_48() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07-g-ptq-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let q2_path = dir.join("q2.gguf");
+        let ptq_path = dir.join("ptq.gguf");
+        let base_opts = SyntheticOpts {
+            name: "Synthetic 24/4/48",
+            layers: 4,
+            vocab: 128,
+            embed: 1024,
+            ff: 2048,
+            heads: Some((24, 4)),
+            head_dim: 256,
+            ssm_value_heads: 48,
+            hadamard_block: 1024,
+            separate_head: true,
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&q2_path, &base_opts)?;
+        write_synthetic_bonsai_gguf(&ptq_path, &SyntheticOpts {
+            ptq_tensors: &["token_embd.weight", "output.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight"],
+            ..base_opts
+        })?;
+        let (q2_gguf, ptq_gguf) = (crate::gguf::Gguf::open(&q2_path)?, crate::gguf::Gguf::open(&ptq_path)?);
+        let (q2_model, ptq_model) = (Model::load(&q2_gguf)?, Model::load(&ptq_gguf)?);
+        let prompt = [1u32, 7, 19, 3, 25];
+        let mut q2 = GpuModel::load_pascal_with_ptq_unpack(&q2_model, 0, 256, 32, 64 << 20, Some(0), None, false)?;
+        let want_prefill = q2.prefill(&prompt)?;
+        q2.save_state()?;
+        let want_decode = q2.step(11)?;
+        q2.restore_state()?;
+        let want_replay = q2.step(11)?;
+        compare("rs07-g q2 restore", &want_replay, &want_decode, 1e-6, 1e-5)?;
+        drop(q2);
+
+        for resident in [0, 2] {
+            let mut ptq = GpuModel::load_pascal_with_ptq_unpack(&ptq_model, 0, 256, 32, 64 << 20, Some(resident), None, true)?;
+            compare(&format!("rs07-g ptq r{resident} prefill"), &ptq.prefill(&prompt)?, &want_prefill, 1e-6, 1e-5)?;
+            ptq.save_state()?;
+            compare(&format!("rs07-g ptq r{resident} decode"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
+            ptq.restore_state()?;
+            compare(&format!("rs07-g ptq r{resident} restore"), &ptq.step(11)?, &want_decode, 1e-6, 1e-5)?;
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

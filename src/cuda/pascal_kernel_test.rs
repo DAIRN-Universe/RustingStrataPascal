@@ -56,23 +56,40 @@ fn rs07_hadamard_4096() -> Result<()> {
 #[test]
 #[ignore = "requires SM 6.1"]
 fn rs07_hadamard_distinct_widths() -> Result<()> {
-    let gpu = Gpu::new_pascal_profile(0, true, 512)?;
+    check_hadamard_distinct_widths(512, &[2560, 4096, 9216], 16, 32)
+}
+
+#[test]
+#[ignore = "requires SM 6.1"]
+fn rs07_g_hadamard_1024_target_widths() -> Result<()> {
+    check_hadamard_distinct_widths(1024, &[5120, 6144, 17408], 16, 48)
+}
+
+fn check_hadamard_distinct_widths(block: usize, widths: &[usize], nk: usize, nv: usize) -> Result<()> {
+    let gpu = Gpu::new_pascal_profile(0, true, block)?;
     let g: &dyn Backend = &gpu;
     let rows = 3;
-    let scratch = g.zeros::<f32>(rows * 9216 + 1)?;
-    for (slot, n) in [2560, 4096, 9216].into_iter().enumerate() {
+    let max_width = *widths.iter().max().unwrap();
+    let scratch = g.zeros::<f32>(rows * max_width + 1)?;
+    let perm_width = nv * 128;
+    for (slot, &n) in widths.iter().enumerate() {
         let signs: Vec<_> = (0..n).map(|i| if i % (slot + 2) == 0 { -1.0 } else { 1.0 }).collect();
         let sign = g.zeros::<f32>(n)?;
         g.put(&signs, &sign, 0)?;
         let input = xs(rows * n);
         let x = g.zeros::<f32>(input.len())?;
         g.put(&input, &x, 0)?;
-        // Regroup 32 V heads of 128 values from 16 tiled K groups before rotation.
         let mut perm = None;
+        let rep = nv / nk;
         let source_col = |j: usize| {
-            if n == 4096 { (j / 256 + (j / 128 % 2) * 16) * 128 + j % 128 } else { j }
+            if n == perm_width && rep > 1 {
+                let (h, r, k) = (j % 128, j / 128 % rep, j / 128 / rep);
+                h + 128 * (k + nk * r)
+            } else {
+                j
+            }
         };
-        if n == 4096 {
+        if n == perm_width && rep > 1 {
             let indices: Vec<_> = (0..n).map(|j| source_col(j) as u32).collect();
             let buf = g.zeros::<u32>(n)?;
             g.put(&indices, &buf, 0)?;
@@ -81,16 +98,16 @@ fn rs07_hadamard_distinct_widths() -> Result<()> {
         let expected: Vec<_> = input.chunks_exact(n).flat_map(|row| {
             let signs = &signs;
             (0..n).map(move |i| {
-                let base = i / 512 * 512;
-                let sum: f64 = (0..512).map(|j| {
-                    let parity = if (i % 512 & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+                let base = i / block * block;
+                let sum: f64 = (0..block).map(|j| {
+                    let parity = if (i % block & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
                     parity * f64::from(row[source_col(base + j)]) * f64::from(signs[base + j])
                 }).sum();
-                (sum / 512f64.sqrt()) as f32
+                (sum / (block as f64).sqrt()) as f32
             })
         }).collect();
         g.put(&vec![f32::NAN; rows * n + 1], &scratch, 0)?;
-        g.hadamard(x.addr(), 0, sign.addr(), perm.as_ref().map_or(0, |b| b.addr()), scratch.addr(), n, 512, rows)?;
+        g.hadamard(x.addr(), 0, sign.addr(), perm.as_ref().map_or(0, |b| b.addr()), scratch.addr(), n, block, rows)?;
         check_output(&g.get(&scratch, 0, rows * n + 1)?, &expected, 1e-6, 1e-5)?;
         assert_eq!(g.get::<f32>(&x, 0, input.len())?, input, "Hadamard changed its source");
     }
@@ -178,6 +195,12 @@ fn pascal_delta_state() -> Result<()> {
 #[ignore = "requires SM 6.1"]
 fn rs07_delta_state_16_32() -> Result<()> {
     check_pascal_delta_state(16, 32)
+}
+
+#[test]
+#[ignore = "requires SM 6.1"]
+fn rs07_g_delta_state_16_48() -> Result<()> {
+    check_pascal_delta_state(16, 48)
 }
 
 fn check_pascal_delta_state(nk: usize, nv: usize) -> Result<()> {

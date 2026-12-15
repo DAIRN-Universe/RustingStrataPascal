@@ -1,0 +1,56 @@
+diff --git a/tools/pascal-test.sh b/tools/pascal-test.sh
+index 7d04d05b..bb4e5e01 100755
+--- a/tools/pascal-test.sh
++++ b/tools/pascal-test.sh
+@@ -168,6 +168,21 @@ safety() {
+   kernel conv "$kernels::pascal_conv_fifo" "$selected" L3
+ }
+ for stage in $stages; do
++  if [[ $group == rs07-ptq ]]; then
++    case $stage in
++      L1) add lib exhaustive_fixture - rs07-ptq ;;
++      L2) add gpu gpu_exhaustive - rs07-ptq ;;
++      L3)
++        for tool in memcheck initcheck racecheck synccheck; do
++          [[ $sanitizer == all || $sanitizer == "$tool" ]] || continue
++          case $tool in racecheck|synccheck) add gpu gpu_exhaustive NA rs07-ptq ;;
++            *) add gpu gpu_exhaustive "$tool" rs07-ptq ;;
++          esac
++        done ;;
++      *) die "rs07-ptq supports L1 through L3" ;;
++    esac
++    continue
++  fi
+   case $stage in
+     L1) [[ $group == all || $group == host || $stages != L1 ]] || die "L1 supports only host"; host ;;
+     L2) isolated ;;
+@@ -426,6 +441,7 @@ if [[ " ${targets[*]} " == *" model "* && -z $hw_reason ]]; then
+ fi
+ cache_manifest() {
+   local cache=${XDG_CACHE_HOME:-}/rusting_strata
++  if [[ $group == rs07-ptq ]]; then cache=${XDG_CACHE_HOME:-}/rs07-ptq; fi
+   if [[ -z $hw_reason && -n ${XDG_CACHE_HOME:-} && -d $cache ]]; then
+     find "$cache" -maxdepth 1 -type f -name '*.cubin' -print0 | sort -z | xargs -0 -r sha256sum --
+   fi
+@@ -446,7 +462,11 @@ if [[ " ${targets[*]} " == *" lib "* || ( -z $hw_reason && ( " ${targets[*]} " =
+   # A non-applicable sanitizer selection has no executable dependency.
+   for i in "${!names[@]}"; do
+     if [[ ${targets[i]} != cli && ${tools[i]} != NA ]]; then
+-      resolve lib_bin lib library --lib
++      if [[ $group == rs07-ptq ]]; then
++        resolve lib_bin example rs07_ptq --example rs07_ptq
++      else
++        resolve lib_bin lib library --lib
++      fi
+       break
+     fi
+   done
+@@ -514,7 +534,7 @@ label=selection
+ if ((overall)); then
+   printf 'Selection did not pass (exit %s). See %s\n' "$overall" "$evidence"
+ else
+-  if awk -F '\t' '$1 ~ /::/ && $2 == "PASS" { found=1 } END { exit !found }' "$evidence"; then
++  if awk -F '\t' '($1 ~ /::/ || $1 ~ /^rs07-ptq\//) && $2 == "PASS" { found=1 } END { exit !found }' "$evidence"; then
+     printf 'Selected checks passed. See %s\n' "$evidence"
+   else
+     printf 'No applicable checks executed. See %s\n' "$evidence"

@@ -996,6 +996,7 @@ pub(crate) const PASCAL_MAX_CHUNK: usize = 32;
 // The candidate envelope keeps model positions, FP16 KV row offsets and single-token
 // partial strides bounded. The kernels index KV heads directly and do not require two heads.
 const PASCAL_MAX_KV_HEADS: usize = 8;
+const PASCAL_MAX_GQA_GROUP: usize = 8;
 const PASCAL_GQA_GROUPS: [usize; 4] = [1, 2, 4, 8];
 
 fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
@@ -1003,15 +1004,16 @@ fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::
         "unsupported SM 6.1 attention head dimension {hd}");
     anyhow::ensure!(nh > 0 && (1..=PASCAL_MAX_KV_HEADS).contains(&nkv) && nh.is_multiple_of(nkv),
         "unsupported SM 6.1 attention head counts {nh}/{nkv}");
-    anyhow::ensure!(PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
-        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be 1, 2, 4 or 8");
+    anyhow::ensure!((1..=PASCAL_MAX_GQA_GROUP).contains(&(nh / nkv)),
+        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be in 1..={PASCAL_MAX_GQA_GROUP}");
     Ok(())
 }
 
 pub(crate) fn check_pascal_prefill_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
     check_pascal_attention_geometry(nh, nkv, hd)?;
-    // RS04-C validated this prefill family on Lenovo with two KV heads.
-    anyhow::ensure!(nkv == 2, "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
+    // RS04-C validated this prefill family on Lenovo with two KV heads and power-of-two GQA.
+    anyhow::ensure!(nkv == 2 && PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
+        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
     Ok(())
 }
 
@@ -1023,9 +1025,9 @@ pub(crate) fn check_pascal_decode_admission(nh: usize, nkv: usize, hd: usize) ->
     Ok(())
 }
 
-/// The expanded validation profile is limited to the geometry covered by the RS06-H 16/4 fixtures.
+/// The expanded validation profile accepts all attention geometries within the verified SM 6.1 envelope.
 pub(crate) fn check_pascal_model_attention(nh: usize, nkv: usize, hd: usize, validate: bool) -> anyhow::Result<()> {
-    if validate && (nh, nkv, hd) == (16, 4, 256) {
+    if validate {
         return check_pascal_attention_geometry(nh, nkv, hd);
     }
     check_pascal_decode_admission(nh, nkv, hd)
@@ -3288,23 +3290,27 @@ mod tests {
 
     #[test]
     fn rs06_h_checks_pascal_attention_policy_and_decode_resources() {
-        use super::{PASCAL_GQA_GROUPS, PASCAL_MAX_CONTEXT, PASCAL_SHARED_LIMIT,
-            check_pascal_attention_geometry, check_pascal_decode_admission, check_pascal_prefill_admission,
-            decode_shared, grouped_decode_kernel, pascal_decode_partials};
+        use super::{PASCAL_MAX_CONTEXT, PASCAL_MAX_GQA_GROUP, PASCAL_SHARED_LIMIT,
+            check_pascal_attention_geometry, check_pascal_decode_admission, check_pascal_model_attention,
+            check_pascal_prefill_admission, decode_shared, grouped_decode_kernel, pascal_decode_partials};
 
         for (hd, shared) in [(64, 2048), (128, 4096), (256, 8192)] {
             assert_eq!(decode_shared(hd), shared);
             for nkv in [1, 2, 4, 8] {
-                for group in PASCAL_GQA_GROUPS {
+                for group in 1..=PASCAL_MAX_GQA_GROUP {
                     let nh = nkv * group;
                     assert!(check_pascal_attention_geometry(nh, nkv, hd).is_ok());
-                    assert_eq!(check_pascal_prefill_admission(nh, nkv, hd).is_ok(), nkv == 2);
+                    assert!(check_pascal_model_attention(nh, nkv, hd, true).is_ok());
+                    assert_eq!(check_pascal_prefill_admission(nh, nkv, hd).is_ok(),
+                        nkv == 2 && super::PASCAL_GQA_GROUPS.contains(&group));
                     assert_eq!(check_pascal_decode_admission(nh, nkv, hd).is_ok(), (hd, nh, nkv) == (256, 8, 2));
+                    assert_eq!(check_pascal_model_attention(nh, nkv, hd, false).is_ok(), (hd, nh, nkv) == (256, 8, 2));
                     assert_eq!(pascal_decode_partials(nh, nkv, hd).unwrap() as usize,
                         nh * super::ATT_SPLITS * (hd + 2));
                     assert!(i32::try_from(PASCAL_MAX_CONTEXT * nkv * hd).is_ok());
-                    let (name, dynamic) = grouped_decode_kernel(hd, group, hd == 128);
-                    let (expected, bytes) = match (hd, group) {
+                    let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
+                    let (name, dynamic) = grouped_decode_kernel(hd, g, hd == 128);
+                    let (expected, bytes) = match (hd, g) {
                         (128, 4) => ("attn_decode_gqa4_128".to_string(), 20_480),
                         (128, _) => ("attn_decode_gqa_128".to_string(), 36_864),
                         _ => (format!("attn_decode_gqa_{hd}"), shared),
@@ -3314,9 +3320,13 @@ mod tests {
                 }
             }
         }
-        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (6, 2, 256),
-            (8, 2, 512), (9, 9, 256), (16, 1, 256), (usize::MAX, 1, 256)] {
+        assert!(check_pascal_attention_geometry(24, 4, 256).is_ok());
+        assert!(check_pascal_model_attention(24, 4, 256, true).is_ok());
+        assert!(check_pascal_model_attention(24, 4, 256, false).is_err());
+        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (25, 4, 256),
+            (8, 2, 512), (9, 9, 256), (16, 1, 256), (18, 2, 256), (36, 4, 256), (usize::MAX, 1, 256)] {
             assert!(check_pascal_attention_geometry(nh, nkv, hd).is_err());
+            assert!(check_pascal_model_attention(nh, nkv, hd, true).is_err());
             assert!(check_pascal_decode_admission(nh, nkv, hd).is_err());
             assert!(check_pascal_prefill_admission(nh, nkv, hd).is_err());
         }

@@ -405,6 +405,16 @@ fn rs07_checks_16_4_model_dispatch() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the experimental SM 6.1 CUDA backend"]
+fn rs07_g_checks_24_4_model_dispatch() -> anyhow::Result<()> {
+    let gpu = Gpu::new_pascal_profile(0, true, 1024)?;
+    for ctx in [33, 256, 512, 1024, 4096] {
+        check_bonsai_attention_dispatch(&gpu, ctx, 24, 4)?;
+    }
+    Ok(())
+}
+
 fn check_rs07_fused_rope(g: &dyn crate::backend::Backend, pos: usize) -> anyhow::Result<()> {
     let (nh, nkv, hd, n_rot) = (16, 4, 256, 64);
     let (eps, base) = (1e-6, 10_000_000.0);

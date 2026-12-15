@@ -264,3 +264,57 @@ fn rs06_h_checks_decode_geometry_matrix() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
+fn rs07_g_checks_decode_gqa_6_and_odd_ratios() -> anyhow::Result<()> {
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let limit = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)? as usize;
+    let stream = ctx.new_stream()?;
+    for (hd, nkv, group) in [
+        (256, 4, 6),
+        (256, 4, 3),
+        (256, 4, 5),
+        (256, 4, 7),
+        (128, 2, 3),
+        (64, 2, 5),
+    ] {
+        let nh = nkv * group;
+        let kv_stride = nkv * hd;
+        let count = KV_LENGTHS.last().unwrap() * kv_stride;
+        let (k, v) = (fp16_bits(&distinct_kv(count, 7)), fp16_bits(&distinct_kv(count, 13)));
+        let probe = DecodeProbe { hd, nh, nkv, scale: 1.0 / (hd as f32).sqrt() };
+        let q = xs(nh * hd + 3).split_off(3);
+        let mut gate = xs(2 * q.len() + 7).split_off(7);
+        for head in gate.chunks_exact_mut(2 * hd) {
+            head[..hd].fill(f32::NAN);
+        }
+        let dq = stream.clone_htod(&q)?;
+        let dgate = stream.clone_htod(&gate)?;
+        for grouped in [false, true] {
+            let (name, shared) = probe.kernel(grouped);
+            check_pascal_decode_kernel(&functions, limit, &name, shared)?;
+        }
+        for n in [1, 31, 32, 33, 256, 1024, 4096] {
+            let end = n * kv_stride;
+            let want = gated_decode_reference(&q, &k[..end], &v[..end], &probe, &gate);
+            let cache = |kv: &[u16]| {
+                let mut rows = kv[..end].to_vec();
+                rows.resize(end + kv_stride, 0x7e00);
+                stream.clone_htod(&rows)
+            };
+            let dk = cache(&k)?;
+            let dv = cache(&v)?;
+            for grouped in [false, true] {
+                let got = probe.run(&stream, &functions, n, grouped, &dq, &dk, &dv, Some(&dgate))?;
+                for (h, (actual, expected)) in got.chunks_exact(hd).zip(want.chunks_exact(hd)).enumerate() {
+                    let err = rel_l2(actual, expected);
+                    ensure!(err <= DECODE_REL_L2_TOLERANCE,
+                        "RS07-G HD={hd} Q/KV={nh}/{nkv} G={group} prefix {n}, grouped={grouped} head {h}: relative L2 {err:e}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

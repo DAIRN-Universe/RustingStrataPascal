@@ -25,7 +25,8 @@
 |---|---|---|
 | RS05 — Final Validation | Полный Racecheck Bonsai без замечаний. Логиты побайтово совпадают с контролем 1.7.0 | **завершён / GO для RS05-U3** |
 | RS06 — Bonsai Practical Runtime | Практическое использование Bonsai 2B: контекст 512–4096, Chat, `interface` и API ([RS06-B.md](RS06-B.md)) | **IMPLEMENTED — PENDING VALIDATION** |
-| RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B | планируется |
+| RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B | **IMPLEMENTED — PENDING VALIDATION** ([RS07](RS07.md)) |
+| RS07-G — Generalized Dense Geometry | Обобщение плотной геометрии Qwen35 на Pascal (GQA=6, DeltaNet 16/48, Hadamard 1024, 27B PTQ1_0) | **COMPATIBLE (HOST) — PENDING LENOVO** ([RS07-G](RS07-G.md)) |
 | RS08 — Performance Optimization | RS04-D, оптимизация передачи весов, DP4A prefill, KV q8_0 | планируется |
 | RS09 — Dense Architecture Extension | Поддержка других Dense-моделей по отдельному ТЗ | планируется |
 
@@ -83,3 +84,14 @@
 - Явный отказ для MoE на Pascal остаётся отдельной задачей; её точный этап утверждается отдельно. Код MoE upstream сохраняется.
 
 **Исключено:** адаптация и аппаратное тестирование MoE на Pascal.
+
+## RS10 — Полностью резидентный MoE на Pascal
+
+| Этап | Объём | Статус |
+| --- | --- | --- |
+| RS10-A | Минимальный decode-only CUDA-патч, контрольный коммит `f06702168a892cf93b38845e776b11f17d899de7`. | **L1 PASS; LENOVO PENDING** |
+| RS10-B | Проверка контрольного коммита на Lenovo: модуль NVRTC, CPU/GPU-паритет, CUDA-санитайзеры, Bonsai 2B Q2_0. | **PENDING LOCAL LENOVO RUN** |
+| RS10-MoE | Huihui Q4_K_M, все эксперты и KV в VRAM, без CPU worker и стриминга. Отдельная сборка форка и минимальная upstream-сборка. | **ACER PASS; LENOVO PENDING** |
+| RS10 — promotion | Сверка Lenovo-логов, численный паритет, отрицательный тест памяти, Boole при наличии, регрессия dense. Затем рассмотрение main и upstream PR. | **NO-GO до аппаратной приёмки** |
+
+[Отчёт RS10 и подготовка аппаратной проверки](RS10.md) · [Контрольный отчёт RS10-A](RS10-A.md)

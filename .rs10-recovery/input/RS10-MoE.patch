@@ -1,0 +1,667 @@
+diff --git a/src/cuda/mod.rs b/src/cuda/mod.rs
+index 3d644b21..f72ec255 100644
+--- a/src/cuda/mod.rs
++++ b/src/cuda/mod.rs
+@@ -543,6 +543,10 @@ fn pascal_fp16_kv(k: Option<&std::ffi::OsStr>, v: Option<&std::ffi::OsStr>, both
+ pub(crate) const PASCAL_SHARED_LIMIT: usize = 48 * 1024;
+ pub(crate) const PASCAL_HEADS: (usize, usize, usize) = (8, 2, 256);
+ 
++pub(crate) fn pascal_moe_attention(nh: usize, nkv: usize, hd: usize) -> bool {
++    hd == 128 && (1..=32).contains(&nkv) && (nkv..=64).contains(&nh) && nh.is_multiple_of(nkv)
++}
++
+ #[cfg(test)]
+ mod pascal_tests;
+ 
+@@ -965,10 +969,17 @@ impl Gpu {
+         Ok(g)
+     }
+ 
+-    pub(crate) fn check_pascal_projection(&self, cols: usize) -> anyhow::Result<()> {
+-        let ty = GgmlType::Q2_0;
+-        let (_, name) = Self::gemv_cols("gemv", ty, cols)?;
+-        let (launch, _) = Self::gemv_cfg(ty, 1, cols, 1);
++    pub(crate) fn prepare_pascal_moe(&self, base: f32, n_rot: usize) -> anyhow::Result<()> {
++        for (name, shared) in [("attn_decode_128", 4096), ("moe_route", 0), ("moe_combine", 0)] {
++            check_pascal_launch(self.f(name), name, 256, shared)?;
++        }
++        self.rope_fr(base, n_rot)?;
++        Ok(())
++    }
++
++    pub(crate) fn check_pascal_projection(&self, ty: GgmlType, cols: usize, routed: bool) -> anyhow::Result<()> {
++        let (_, name) = Self::gemv_cols(if routed { "moe_gemv" } else { "gemv" }, ty, cols)?;
++        let (launch, _) = Self::gemv_cfg(ty, 4096, cols, 1);
+         check_pascal_launch(self.f(&name), &name, launch.block_dim.0, launch.shared_mem_bytes as usize)
+     }
+ 
+@@ -1352,10 +1363,12 @@ impl Gpu {
+     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
+         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+         if self.pascal {
+-            anyhow::ensure!((nh, nkv, hd) == PASCAL_HEADS && nt == 1 && qg != 0
+-                && ns1 == ATT_SPLITS_1 && xq == 0 && sel == 0 && sst == 0 && sink == 0
++            let dense = (nh, nkv, hd) == PASCAL_HEADS && qg != 0 && xq == 0;
++            let moe = qg == 0 && pascal_moe_attention(nh, nkv, hd);
++            anyhow::ensure!((dense || moe) && nt == 1
++                && ns1 == ATT_SPLITS_1 && sel == 0 && sst == 0 && sink == 0
+                 && win == 0 && kvt == 0 && scale.is_finite(),
+-                "SM 6.1 CUDA supports only single-token gated dense attention");
++                "SM 6.1 CUDA attention requires a supported fixed single-token geometry");
+         }
+         let (gq_min, per_head, grouped) = decode_launch_policy(self.pascal, gq_min);
+         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
+@@ -2744,6 +2757,8 @@ impl Backend for Gpu {
+     }
+ 
+     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
++        anyhow::ensure!(!self.pascal || (mb == 0 && hid == 0 && t == 1),
++            "Pascal MoE requires single-token routing without a host mailbox");
+         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
+         launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin);
+         Ok(())
+@@ -2792,6 +2807,8 @@ impl Backend for Gpu {
+     }
+ 
+     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
++        anyhow::ensure!(!self.pascal || (mb == 0 && t == 1),
++            "Pascal MoE requires single-token expert combine without a host mailbox");
+         let mut c = Self::grid(n);
+         c.grid_dim.1 = t as u32;
+         launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32);
+diff --git a/src/cuda/pascal_tests.rs b/src/cuda/pascal_tests.rs
+index f68e87ac..f1d6c5c6 100644
+--- a/src/cuda/pascal_tests.rs
++++ b/src/cuda/pascal_tests.rs
+@@ -92,7 +92,7 @@ fn pascal_q2_gemv_matches_cpu() -> anyhow::Result<()> {
+     let ty = GgmlType::Q2_0;
+     let rows = 43;
+     for cols in [512, 2048, 6144] {
+-        gpu.check_pascal_projection(cols)?;
++        gpu.check_pascal_projection(ty, cols, false)?;
+         let data: Vec<u8> = (0..rows * cols / ty.block_elems()).flat_map(|block| {
+             let scale = f16::from_f32(0.03125 + (block % 7) as f32 / 128.0);
+             scale.to_le_bytes().into_iter()
+@@ -194,3 +194,74 @@ fn pascal_kv_decode_matches_cpu() -> anyhow::Result<()> {
+     }
+     Ok(())
+ }
++
++#[test]
++#[ignore = "requires explicit Pascal opt-in, NVRTC 12.x and SM 6.1 hardware"]
++fn pascal_resident_moe_k_quants_match_cpu() -> anyhow::Result<()> {
++    let gpu = Gpu::new_pascal(0)?;
++    let backend: &dyn Backend = &gpu;
++    let (rows, cols, experts) = (37, 1024, 3);
++    let step = backend.zeros::<i32>(2)?;
++    let logits = backend.zeros::<f32>(experts)?;
++    let table = backend.zeros::<i32>(experts)?;
++    let id = backend.zeros::<i32>(1)?;
++    let slot = backend.zeros::<i32>(1)?;
++    let score = backend.zeros::<f32>(1)?;
++    let weight = backend.zeros::<f32>(1)?;
++    let scores = [0.25_f32, 3.0, -2.0];
++    let placement = [2_i32, 0, 1];
++    backend.put(&scores, &logits, 0)?;
++    backend.put(&placement, &table, 0)?;
++    gpu.moe_route(logits.addr(), experts, 1, 0.0, table.addr(), id.addr(), score.addr(),
++        slot.addr(), weight.addr(), 0, 0, cols, 0, step.addr(), 1, 0, false, 0, 0)?;
++    let expected_id = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
++    assert_eq!(backend.get::<i32>(&id, 0, 1)?, [expected_id as i32]);
++    assert_eq!(backend.get::<i32>(&slot, 0, 1)?, [placement[expected_id]]);
++    compare(&backend.get::<f32>(&weight, 0, 1)?, &[1.0], 1e-6)?;
++
++    let input = values(cols, 7);
++    let rounded: Vec<f32> = input.chunks_exact(32).flat_map(|group| {
++        let max = group.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
++        group.iter().map(move |x| (x * (127.0 / max)).round_ties_even() * (max / 127.0))
++    }).collect();
++    let x = backend.zeros::<f32>(cols)?;
++    backend.put(&input, &x, 0)?;
++    for ty in [GgmlType::Q4K, GgmlType::Q6K] {
++        gpu.check_pascal_projection(ty, cols, true)?;
++        let row_bytes = ty.row_bytes(cols as u64);
++        let expert_bytes = rows * row_bytes;
++        let data: Vec<u8> = (0..experts * rows * cols / ty.block_elems()).flat_map(|index| {
++            let mut block: Vec<u8> = (0..ty.block_bytes()).map(|i| ((index * 19 + i * 31 + index / 7) % 256) as u8).collect();
++            let scale = f16::from_f32(0.004 + (index % 11) as f32 * 0.0005).to_le_bytes();
++            if ty == GgmlType::Q4K {
++                block[0..2].copy_from_slice(&scale);
++                block[2..4].copy_from_slice(&f16::from_f32(0.002).to_le_bytes());
++            } else {
++                let tail = block.len() - 2;
++                block[tail..].copy_from_slice(&scale);
++            }
++            block
++        }).collect();
++        let offset = placement[expected_id] as usize * expert_bytes;
++        let tensor = Tensor { ty, cols, rows, data: &data[offset..offset + expert_bytes], scale: 1.0 };
++        let mut expected = vec![0.0; rows];
++        tensor.matvec(&rounded, &mut expected);
++        let stride = expert_bytes.next_multiple_of(16);
++        let w = backend.zeros::<u8>(stride * experts)?;
++        for (idx, bytes) in data.chunks_exact(expert_bytes).enumerate() {
++            backend.put(bytes, &w, idx * stride)?;
++        }
++        let y = backend.zeros::<f32>(rows + 1)?;
++        backend.put(&[99.0_f32], &y, rows)?;
++        gpu.moe_gemv(ty, rows, cols, w.addr(), stride, slot.addr(), 1, x.addr(), cols, 1, y.addr(), None, 0)?;
++        let actual = backend.get::<f32>(&y, 0, rows + 1)?;
++        assert_eq!(actual[rows], 99.0);
++        compare(&actual[..rows], &expected, 1e-4)?;
++        let residual = backend.zeros::<f32>(rows)?;
++        backend.put(&vec![0.125_f32; rows], &residual, 0)?;
++        gpu.moe_combine(residual.addr(), y.addr(), weight.addr(), 1, 0, 0, 0, 0, step.addr(), slot.addr(), rows, 1)?;
++        for v in &mut expected { *v += 0.125; }
++        compare(&backend.get::<f32>(&residual, 0, rows)?, &expected, 1e-4)?;
++    }
++    Ok(())
++}
+diff --git a/src/expert_cache.rs b/src/expert_cache.rs
+index 9fcf3d51..dd78572a 100644
+--- a/src/expert_cache.rs
++++ b/src/expert_cache.rs
+@@ -5,6 +5,7 @@
+ use crate::backend::{Backend, Buf};
+ use crate::model::Model;
+ use crate::quant::GgmlType;
++use anyhow::Context;
+ use std::path::PathBuf;
+ 
+ /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
+@@ -68,12 +69,23 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as
+ /// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
+ /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
+ /// something to say.
++fn alloc_pool(gpu: &dyn Backend, slot_bytes: usize, slots: usize) -> anyhow::Result<Pool> {
++    let bytes = slots.checked_mul(slot_bytes).context("expert pool size overflow")?;
++    Ok(Pool { buf: gpu.zeros::<u8>(bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
++}
++
++pub(crate) fn check_resident_expert_budget(pool_bytes: usize, table_bytes: usize, budget: usize) -> anyhow::Result<()> {
++    let required = pool_bytes.checked_add(table_bytes).context("resident expert budget overflow")?;
++    anyhow::ensure!(required <= budget,
++        "Pascal fully resident experts need {required} bytes including slot padding and indices, only {budget} bytes available");
++    Ok(())
++}
++
+ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+     loop {
+         let r = specs.iter().map(|&(slot_bytes, k)| {
+-            let slots = pool_slots(frac, k, min);
+-            Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
++            alloc_pool(gpu, slot_bytes, pool_slots(frac, k, min))
+         }).collect::<anyhow::Result<Vec<_>>>();
+         match r {
+             Ok(p) => return Ok(p),
+@@ -294,8 +306,13 @@ impl ExpertCache {
+             layers.push(Some((pid, mats)));
+         }
+         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
++        let resident_only = gpu.experimental_pascal();
++        if resident_only {
++            let index_bytes = layers.iter().flatten().count() * n * size_of::<i32>();
++            check_resident_expert_budget(total, index_bytes, budget)?;
++        }
+         let frac = (budget as f64 / total.max(1) as f64).min(1.0);
+-        let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
++        let profile = (!resident_only && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()).then(|| profile_path(m));
+         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
+             .filter(|b| b.len() >= 4 * c.n_layer * n)
+             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
+@@ -310,7 +327,7 @@ impl ExpertCache {
+         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
+         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+ 
+-        let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
++        let host = if !resident_only && map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
+         let mapped = host.is_some();
+         if mapped { pool_specs.clear(); }
+         let pools = match arena.filter(|_| !mapped) {
+@@ -330,6 +347,8 @@ impl ExpertCache {
+                 }
+                 out
+             }
++            None if resident_only => pool_specs.iter().map(|&(bytes, slots)| alloc_pool(gpu, bytes, slots))
++                .collect::<anyhow::Result<Vec<_>>>().context("allocate all Pascal expert slots in VRAM")?,
+             None => alloc_pools(gpu, &pool_specs, frac, 0, margin)?,
+         };
+         let mut out: Vec<Option<LayerExperts>> = Vec::new();
+@@ -350,6 +369,8 @@ impl ExpertCache {
+         if mapped { return Ok(cache); }
+         cache.fill(m, gpu, true)?;
+         cache.full = (cache.slot_bytes_total(), cache.slots());
++        anyhow::ensure!(!resident_only || (!cache.mapped() && cache.fully_resident()),
++            "Pascal MoE requires every expert in device memory");
+         Ok(cache)
+     }
+ 
+@@ -1001,6 +1022,13 @@ mod tests {
+ 
+     /// `resize` keeps one slot a pool however small the budget (`min` 1), and the load never goes past a pool's
+     /// experts; `new` (`min` 0) rounds down as before.
++    #[test]
++    fn pascal_expert_budget_includes_tables_and_never_reduces_slots() {
++        assert!(super::check_resident_expert_budget(80, 12, 92).is_ok());
++        assert!(super::check_resident_expert_budget(80, 12, 91).is_err());
++        assert!(super::check_resident_expert_budget(usize::MAX, 1, usize::MAX).is_err());
++    }
++
+     #[test]
+     fn pool_slots_keep_the_floor_and_the_ceiling() {
+         assert_eq!(pool_slots(0.0, 256, 1), 1);
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+index 722bbfd4..4cbde847 100644
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -1835,7 +1835,7 @@ impl<'a> GpuModel<'a> {
+         // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
+         // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
+         if let Some(cache) = cache.as_ref().filter(|_| {
+-            crate::weights::mlock_experts_on()
++            !gpu.experimental_pascal() && crate::weights::mlock_experts_on()
+                 && crate::weights::fits_ram()
+                 && !(gpu.host_share() && !m.w.g.anon_spans().is_empty())
+         }) {
+@@ -1856,17 +1856,18 @@ impl<'a> GpuModel<'a> {
+         }
+         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
+         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
+-        let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
+-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
++        let resident_pascal = gpu.experimental_pascal() && !moe_layers.is_empty();
++        let host_exp = if !resident_pascal && cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
++        let worker = if !resident_pascal && !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
+         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
+-        let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
++        let want_prefetch = !resident_pascal && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
+         if c.is_moe() && want_prefetch && !gpu.moe_prefetch_supported() {
+             crate::say!("note: STRATA_MOE_PREFETCH ignored on {} (gfx11xx/iGPU L2 cache too small for MoE expert prefetch)", gpu.device());
+         }
+         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
+         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
+-        let dense_pf = match dense_prefetch_mib(&*gpu, c) {
++        let dense_pf = match if resident_pascal { 0 } else { dense_prefetch_mib(&*gpu, c) } {
+             0 => None,
+             mib => {
+                 let table = gpu.zeros::<u64>(2 * DENSE_PF_MAX * layers.len().max(1))?;
+@@ -5369,14 +5370,19 @@ impl<'a> GpuModel<'a> {
+                     let [(wg, sg), (wu, su), (wd, sd)] = cache.mat_addrs(lx);
+                     let slots = self.slots.addr();
+                     let (mut sq, mut dq) = (0, 0);
+-                    let w = worker.unwrap();
+                     // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
+                     // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
+                     // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
+                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
+                         "the fast path needs every expert of layer {il} in VRAM");
+-                    let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
++                    ensure!(!g.experimental_pascal() || (fast && !cache.mapped() && !resume),
++                        "Pascal MoE requires fully resident experts and GPU-only routing");
++                    let (mb, h_off, y_off) = match worker {
++                        Some(w) => (if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 }, w.layout.h, w.layout.y),
++                        None if fast => (0, 0, 0),
++                        None => bail!("MoE expert misses require a CPU worker"),
++                    };
+                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
+                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
+                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
+@@ -5417,8 +5423,8 @@ impl<'a> GpuModel<'a> {
+                         })?;
+                     }
+                     let route = || match bias {
+-                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
+-                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
++                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, h_off, step, nt, pid, hid, hmin),
++                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, h_off, step, nt, pid, c.router_sigmoid, hid, hmin),
+                     };
+                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
+                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
+@@ -5482,10 +5488,10 @@ impl<'a> GpuModel<'a> {
+                         // them: the resident experts' down GEMV stays ahead of it and overlaps the CPU worker.
+                         g.moe_gemv(md.ty, md.rows, md.cols, wd, sd, slots, kt, p("ge"), md.cols, 1, p("ye"), None, dq)?;
+                         self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
+-                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
++                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, y_off, step, slots, md.rows, nt)?;
+                     } else {
+                         g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
+-                                            fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
++                                            fx, p("wh"), sh, sg, mb, y_off, step, nt)?;
+                     }
+                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
+                     for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {
+@@ -5658,6 +5664,11 @@ impl<'a> GpuModel<'a> {
+         self.tokens += nt;
+         let fast = self.expert_fast_path();
+         let k = self.m.cfg.n_expert_used;
++        if self.gpu.experimental_pascal() && self.m.cfg.is_moe() {
++            ensure!(fast, "Pascal MoE lost full expert residency");
++            self.hits += self.layers.iter().filter(|l| matches!(&l.ffn, Ffn::Moe { .. })).count() * k * nt;
++            return Ok(());
++        }
+         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+             for il in self.first..self.first + self.layers.len() {
+                 if cache.layer(il).is_none() { continue; }
+diff --git a/src/gpu_model/pascal.rs b/src/gpu_model/pascal.rs
+index d808f7d3..33659953 100644
+--- a/src/gpu_model/pascal.rs
++++ b/src/gpu_model/pascal.rs
+@@ -1,22 +1,38 @@
+ use super::{GpuModel, LayerKind, Mixer, Model};
+ use crate::backend::{ATT_SPLITS, Backend};
+-use crate::cuda::{Gpu, PASCAL_HEADS};
++use crate::cuda::{Gpu, PASCAL_HEADS, pascal_moe_attention};
+ use crate::quant::GgmlType;
+ use anyhow::{Context, ensure};
+ 
+ const MAX_CONTEXT: usize = 4096;
+ const MAX_PROJECTION: usize = 16_384;
+ 
++type Projection = (GgmlType, usize, bool);
++
++#[derive(Default)]
++pub(super) struct ResidentInventory {
++    bytes: usize,
++    projections: Vec<Projection>,
++}
++
+ pub(super) fn load<'a>(m: &'a Model<'a>, device: usize, ctx: usize, margin: usize) -> anyhow::Result<GpuModel<'a>> {
+-    let weights = check_model(m, ctx)?;
++    let inventory = check_model(m, ctx)?;
+     let gpu = Gpu::new_pascal(device)?;
+     let c = &m.cfg;
+-    for cols in [c.n_embd, c.n_ff, c.n_head * c.head_dim] {
+-        gpu.check_pascal_projection(cols)?;
++    if c.is_moe() {
++        for &(ty, cols, routed) in &inventory.projections {
++            gpu.check_pascal_projection(ty, cols, routed)?;
++        }
++        gpu.set_vram_margin(margin);
++        gpu.prepare_pascal_moe(c.rope_base, c.n_rot)?;
++    } else {
++        for cols in [c.n_embd, c.n_ff, c.n_head * c.head_dim] {
++            gpu.check_pascal_projection(GgmlType::Q2_0, cols, false)?;
++        }
+     }
+     let (free, total) = gpu.mem_info()?;
+     let kv = 4 * ctx * c.n_head_kv * c.head_dim * c.layers.iter().filter(|&&l| l == LayerKind::Attn).count();
+-    let required = weights.checked_add(kv).and_then(|n| n.checked_add(margin))
++    let required = inventory.bytes.checked_add(kv).and_then(|n| n.checked_add(margin))
+         .context("Pascal resident model byte count overflow")?;
+     ensure!(required <= free && margin < total,
+         "Pascal resident weights and KV require {required} bytes including margin, with {free} bytes free");
+@@ -24,35 +40,45 @@ pub(super) fn load<'a>(m: &'a Model<'a>, device: usize, ctx: usize, margin: usiz
+     let (free, _) = model.gpu.mem_info()?;
+     ensure!(free >= margin, "Pascal resident model leaves {free} bytes free, below the {margin}-byte margin");
+     check_decode_buffers(&model)?;
++    if c.is_moe() {
++        let cache = model.cache.as_ref().context("Pascal MoE did not load its experts")?;
++        ensure!(model.expert_fast_path() && !cache.mapped() && model.worker.is_none(),
++            "Pascal MoE requires every expert in GPU memory with no CPU worker");
++        crate::say!("Pascal MoE resident experts: {}/{} ({} GPU bytes); {} bytes free after load",
++            cache.resident_count(), cache.total_experts(), cache.slot_bytes_total(), free);
++    }
+     Ok(model)
+ }
+ 
+-pub(super) fn check_model(m: &Model<'_>, ctx: usize) -> anyhow::Result<usize> {
++pub(super) fn check_model(m: &Model<'_>, ctx: usize) -> anyhow::Result<ResidentInventory> {
+     let c = &m.cfg;
+     let g = m.w.g;
+-    ensure!(!c.is_moe() && c.n_expert == 0 && c.n_expert_used == 0 && c.n_ff_exp == 0 && c.n_ff_shexp == 0,
+-        "MoE is unsupported on SM 6.1 CUDA");
+-    ensure!(c.arch == "qwen35" && (4..=MAX_CONTEXT).contains(&ctx)
+-        && (1..=128).contains(&c.n_layer) && c.layers.len() == c.n_layer
+-        && c.layers.contains(&LayerKind::Attn) && c.phys_layer.iter().copied().eq(0..c.n_layer),
+-        "SM 6.1 CUDA requires a non-looped dense qwen35 model and context in 4..={MAX_CONTEXT}");
++    ensure!(!g.moe.prefill_cpu && g.moe.cpu_frac.is_none() && g.moe.host_share == 0 && !g.moe.no_fused
++        && ["STRATA_KV_HOST", "STRATA_KV_GROW_MOE", "STRATA_KV_WINDOW", "STRATA_SPEC_SNAP", "STRATA_VERIFY_GEMM"]
++            .iter().all(|key| std::env::var_os(key).is_none()),
++        "SM 6.1 CUDA requires resident fixed KV and the default single-token decode path");
++    ensure!((4..=MAX_CONTEXT).contains(&ctx) && (1..=128).contains(&c.n_layer)
++        && c.layers.len() == c.n_layer && c.phys_layer.iter().copied().eq(0..c.n_layer),
++        "SM 6.1 CUDA requires non-looped layers and context in 4..={MAX_CONTEXT}");
+     ensure!(c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0 && c.idx_top_k == 0
+         && !c.attn_sinks && c.n_swa == 0 && !c.swa.iter().any(|&s| s)
+         && c.n_nextn == 0 && c.eagle3.is_none() && c.dflash.is_none()
+         && m.draft_model.is_none() && m.loras.is_empty() && m.w.aux_g.is_none() && m.w.built.is_empty(),
+         "SM 6.1 CUDA does not support attention extensions, adapters or drafts");
+-    ensure!((c.n_head, c.n_head_kv, c.head_dim) == PASCAL_HEADS && c.q_gate
+-        && c.rope_layer.iter().all(|&r| r) && c.n_rot > 0 && c.n_rot <= c.head_dim
++    if let Some(width) = g.meta.get(&format!("{}.attention.value_length", c.arch)) {
++        ensure!(width.as_u64() == Some(c.head_dim as u64), "SM 6.1 CUDA requires equal key and value widths");
++    }
++    ensure!(c.rope_layer.iter().all(|&r| r) && c.n_rot > 0 && c.n_rot <= c.head_dim
+         && c.n_rot.is_multiple_of(2) && c.rope_base.is_finite() && c.rope_base > 0.0
+         && c.eps.is_finite() && c.eps > 0.0,
+-        "SM 6.1 CUDA requires gated 8/2-head attention of width 256 with valid RoPE and RMSNorm");
+-    if let Some(width) = g.meta.get("qwen35.attention.value_length") {
+-        ensure!(width.as_u64() == Some(256), "SM 6.1 CUDA requires equal key and value widths");
++        "SM 6.1 CUDA requires valid RoPE and RMSNorm");
++    if c.is_moe() {
++        return check_moe_inventory(m);
+     }
+-    ensure!(!g.moe.prefill_cpu && g.moe.cpu_frac.is_none() && g.moe.host_share == 0 && !g.moe.no_fused
+-        && ["STRATA_KV_HOST", "STRATA_KV_GROW_MOE", "STRATA_KV_WINDOW", "STRATA_SPEC_SNAP", "STRATA_VERIFY_GEMM"]
+-            .iter().all(|key| std::env::var_os(key).is_none()),
+-        "SM 6.1 CUDA requires resident fixed KV and the default single-token decode path");
++    ensure!(c.arch == "qwen35" && c.layers.contains(&LayerKind::Attn),
++        "SM 6.1 dense CUDA requires the existing recurrent Hadamard layout");
++    ensure!((c.n_head, c.n_head_kv, c.head_dim) == PASCAL_HEADS && c.q_gate,
++        "SM 6.1 dense CUDA requires gated 8/2-head attention of width 256");
+     let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
+     ensure!(supports_recurrence(ssm, c.layers.contains(&LayerKind::Delta), c.k_interleave),
+         "SM 6.1 CUDA requires the supported recurrent DeltaNet layout");
+@@ -64,7 +90,7 @@ pub(super) fn check_model(m: &Model<'_>, ctx: usize) -> anyhow::Result<usize> {
+     ensure!([c.n_embd, c.n_ff].into_iter().all(|width| (512..=MAX_PROJECTION).contains(&width)
+         && width.is_multiple_of(512)) && (1..=262_144).contains(&c.n_vocab),
+         "SM 6.1 CUDA projection or vocabulary exceeds supported bounds");
+-    check_dense_inventory(m)
++    Ok(ResidentInventory { bytes: check_dense_inventory(m)?, ..Default::default() })
+ }
+ 
+ fn supports_recurrence(shape: (usize, usize, usize, usize, usize), has_delta: bool, interleave: bool) -> bool {
+@@ -82,7 +108,8 @@ fn pascal_requires_recurrent_layout() {
+ }
+ 
+ fn check_decode_buffers(model: &GpuModel<'_>) -> anyhow::Result<()> {
+-    let (nh, nkv, hd) = PASCAL_HEADS;
++    let c = &model.m.cfg;
++    let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
+     let (q, kv) = (nh * hd, nkv * hd);
+     for (name, elements) in [("q", q), ("qg", 2 * q), ("att", q),
+         ("attp", nh * ATT_SPLITS * (hd + 2)), ("kraw", kv), ("k", kv), ("v", kv)] {
+@@ -100,6 +127,91 @@ fn check_decode_buffers(model: &GpuModel<'_>) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++fn check_moe_inventory(m: &Model<'_>) -> anyhow::Result<ResidentInventory> {
++    use GgmlType::{F16, F32, Q4K, Q5K, Q6K, Q8_0};
++    let c = &m.cfg;
++    let g = m.w.g;
++    ensure!(c.layers.iter().all(|&kind| kind == LayerKind::Attn) && !c.q_gate
++        && pascal_moe_attention(c.n_head, c.n_head_kv, c.head_dim),
++        "Pascal MoE requires ungated width-128 attention without recurrent layers");
++    ensure!(c.n_dense < c.n_layer && (1..=512).contains(&c.n_expert)
++        && (1..=c.n_expert.min(32)).contains(&c.n_expert_used)
++        && c.n_ff_shexp == 0 && !c.router_sigmoid && c.expert_weights_scale.is_finite()
++        && c.hadamard.is_none(),
++        "Pascal MoE requires softmax routing, no shared experts and unrotated expert weights");
++    let width_ok = |n: usize| (32..=MAX_PROJECTION).contains(&n) && n.is_multiple_of(32);
++    ensure!(width_ok(c.n_embd) && width_ok(c.n_ff_exp) && (c.n_dense == 0 || width_ok(c.n_ff))
++        && (1..=262_144).contains(&c.n_vocab),
++        "Pascal MoE projection or vocabulary exceeds supported bounds");
++    ensure!(["STRATA_MAP_EXPERTS", "STRATA_EXPERT_MB", "STRATA_MLOCK_EXPERTS", "STRATA_MOE_PREFETCH"]
++        .iter().all(|key| std::env::var_os(key).is_none_or(|v| v == "0")),
++        "Pascal MoE requires device-only resident pools without placement overrides");
++    // A zero expert slot budget still requests offloading in the ordinary loader.
++    ensure!(std::env::var_os("STRATA_EXPERT_MB").is_none(), "Pascal MoE does not accept a partial expert budget");
++
++    let (ed, ff, ef, ne) = (c.n_embd as u64, c.n_ff as u64, c.n_ff_exp as u64, c.n_expert as u64);
++    let (hd, q, kv) = (c.head_dim as u64, (c.head_dim * c.n_head) as u64, (c.head_dim * c.n_head_kv) as u64);
++    let mut inventory = ResidentInventory::default();
++    let mut count = 0;
++    // Returns uploaded bytes. Resident expert slot padding is applied per matrix, just as in ExpertCache.
++    let mut check = |name: &str, dims: &[u64], types: &[GgmlType], projection: bool| -> anyhow::Result<()> {
++        let info = g.tensors.get(name).with_context(|| format!("missing Pascal MoE tensor {name}"))?;
++        let ty = GgmlType::from_u32(info.ty).with_context(|| format!("Pascal MoE tensor {name}"))?;
++        ensure!(types.contains(&ty), "Pascal MoE tensor {name}: unsupported format {}", ty.name());
++        ensure!(info.dims == dims && info.file == 0 && (dims[0] as usize).is_multiple_of(ty.block_elems()),
++            "Pascal MoE tensor {name}: unsupported shape {:?}, expected {dims:?}", info.dims);
++        let tensor = m.w.get(name)?;
++        let bytes = ty.row_bytes(dims[0]) * dims[1..].iter().product::<u64>() as usize;
++        ensure!(tensor.data.len() == bytes && tensor.scale == 1.0, "Pascal MoE tensor {name}: invalid extent or scale");
++        let routed = dims.len() == 3;
++        let uploaded = if routed { (bytes / c.n_expert).next_multiple_of(16) * c.n_expert }
++            else if ty == F16 { bytes * 2 } else { bytes };
++        inventory.bytes = inventory.bytes.checked_add(uploaded).context("Pascal MoE resident byte count overflow")?;
++        if projection {
++            let variant = (crate::backend::upload_type(ty), dims[0] as usize, routed);
++            if !inventory.projections.contains(&variant) { inventory.projections.push(variant); }
++        }
++        count += 1;
++        Ok(())
++    };
++    let projections = [Q4K, Q5K, Q6K, Q8_0, F16, F32];
++    let norms = [F32, F16];
++    let experts = [Q4K, Q5K, Q6K, Q8_0];
++    check("token_embd.weight", &[ed, c.n_vocab as u64], &projections, true)?;
++    check("output_norm.weight", &[ed], &norms, false)?;
++    if g.tensors.contains_key("output.weight") {
++        check("output.weight", &[ed, c.n_vocab as u64], &projections, true)?;
++    }
++    for il in 0..c.n_layer {
++        let mut layer = |name, dims: &[u64], types: &[GgmlType], projection| check(&format!("blk.{il}.{name}"), dims, types, projection);
++        for (name, dims) in [("attn_q.weight", [ed, q]), ("attn_k.weight", [ed, kv]),
++            ("attn_v.weight", [ed, kv]), ("attn_output.weight", [q, ed])] {
++            layer(name, &dims, &projections, true)?;
++        }
++        let ffn_norm = if g.tensors.contains_key(&format!("blk.{il}.post_attention_norm.weight")) {
++            "post_attention_norm.weight"
++        } else { "ffn_norm.weight" };
++        for (name, size) in [("attn_norm.weight", ed), ("attn_q_norm.weight", hd),
++            ("attn_k_norm.weight", hd), (ffn_norm, ed)] {
++            layer(name, &[size], &norms, false)?;
++        }
++        if c.is_moe_layer(il) {
++            layer("ffn_gate_inp.weight", &[ed, ne], &norms, true)?;
++            layer("ffn_gate_exps.weight", &[ed, ef, ne], &experts, true)?;
++            layer("ffn_up_exps.weight", &[ed, ef, ne], &experts, true)?;
++            layer("ffn_down_exps.weight", &[ef, ed, ne], &experts, true)?;
++        } else {
++            layer("ffn_gate.weight", &[ed, ff], &projections, true)?;
++            layer("ffn_up.weight", &[ed, ff], &projections, true)?;
++            layer("ffn_down.weight", &[ff, ed], &projections, true)?;
++        }
++    }
++    ensure!(count == g.tensors.len(), "Pascal MoE found tensors outside the supported resident attention and expert operations");
++    inventory.bytes = inventory.bytes.checked_add((c.n_layer - c.n_dense) * c.n_expert * size_of::<i32>())
++        .context("Pascal MoE slot table size overflow")?;
++    Ok(inventory)
++}
++
+ fn check_dense_inventory(m: &Model<'_>) -> anyhow::Result<usize> {
+     let g = m.w.g;
+     let c = &m.cfg;
+@@ -204,3 +316,78 @@ fn pascal_bonsai_decode_matches_cpu() -> anyhow::Result<()> {
+     file.flush()?;
+     Ok(())
+ }
++
++#[test]
++#[ignore = "requires the reference GGUF or a sparse copy with its intact header and declared size"]
++fn huihui_pascal_metadata_admission() -> anyhow::Result<()> {
++    let path = std::env::var_os("RS10_MOE_GGUF").context("set RS10_MOE_GGUF")?;
++    let g = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
++    let m = Model::load(&g)?;
++    let inventory = check_model(&m, 256)?;
++    ensure!(inventory.projections.contains(&(GgmlType::Q4K, 1024, true)));
++    ensure!(inventory.projections.contains(&(GgmlType::Q6K, 3072, true)));
++    eprintln!("Huihui resident weights, expert slot padding and indices: {} bytes", inventory.bytes);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires SM 6.1 CUDA, NVRTC 12.x and the complete Huihui Q4_K_M GGUF"]
++fn pascal_resident_moe_matches_cpu() -> anyhow::Result<()> {
++    use crate::model::State;
++    use std::io::Write;
++    let path = std::env::var_os("RS10_MOE_GGUF").context("set RS10_MOE_GGUF to the verified Huihui Q4_K_M file")?;
++    let output = std::env::var_os("RS10_MOE_LOGITS").context("set RS10_MOE_LOGITS to a new file")?;
++    let g = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
++    let m = Model::load(&g)?;
++    let mut gpu = GpuModel::load_pascal(&m, 0, 256, 256 << 20)?;
++    let mut state = State::new(&m.cfg);
++    let prompt: Vec<u32> = (33..=48).collect();
++    let mut expected = Vec::new();
++    for &token in &prompt { expected = m.step(&mut state, token); }
++    let actual = gpu.prefill(&prompt)?;
++    let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
++    let compare = |gpu: &GpuModel<'_>, actual: &[f32], expected: &[f32], file: &mut std::io::BufWriter<_>| -> anyhow::Result<()> {
++        ensure!(actual.len() == expected.len() && !actual.is_empty());
++        let (mut sq, mut norm, mut abs) = (0.0, 0.0, 0.0_f64);
++        for (&a, &b) in actual.iter().zip(expected) {
++            ensure!(a.is_finite() && b.is_finite(), "nonfinite MoE logits");
++            let error = f64::from(a) - f64::from(b);
++            sq += error.powi(2);
++            norm += f64::from(b).powi(2);
++            abs = abs.max(error.abs());
++            file.write_all(&a.to_le_bytes())?;
++        }
++        let rel = (sq / norm.max(1e-30)).sqrt();
++        eprintln!("position {}: CPU relative L2 {rel:.6e}, max abs {abs:.6e}", gpu.pos);
++        ensure!(rel <= 0.05 && abs <= 1.0, "Pascal resident MoE logits differ from CPU");
++        let cache = gpu.cache.as_ref().context("missing expert pools")?;
++        ensure!(cache.fully_resident() && !cache.mapped() && gpu.worker.is_none()
++            && gpu.misses == 0 && gpu.mailbox_writes.get() == 0 && gpu.mailbox_reads.get() == 0,
++            "MoE execution left the fully resident path");
++        let c = &gpu.m.cfg;
++        let p = gpu.gpu.get::<f32>(&gpu.bufs["rl"], 0, c.n_expert)?;
++        let ids = gpu.gpu.get::<i32>(&gpu.ids, 0, c.n_expert_used)?;
++        let slots = gpu.gpu.get::<i32>(&gpu.slots, 0, c.n_expert_used)?;
++        let mut sorted: Vec<_> = (0..c.n_expert).collect();
++        sorted.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
++        ensure!(p.iter().all(|v| v.is_finite()), "nonfinite router logits");
++        for (i, &id) in sorted[..c.n_expert_used].iter().enumerate() {
++            ensure!(ids[i] == id as i32 && slots[i] >= 0 && slots[i] == cache.slot(c.n_layer - 1, id),
++                "router top-k or resident slot mismatch");
++        }
++        Ok(())
++    };
++    compare(&gpu, &actual, &expected, &mut file)?;
++    for token in [50, 51, 52, 53] {
++        let actual = gpu.step(token)?;
++        expected = m.step(&mut state, token);
++        compare(&gpu, &actual, &expected, &mut file)?;
++    }
++    let (_, total) = gpu.gpu.mem_info()?;
++    drop(gpu);
++    let result = GpuModel::load_pascal(&m, 0, 256, total);
++    ensure!(result.is_err_and(|e| format!("{e:#}").contains("require") || format!("{e:#}").contains("out of memory")),
++        "impossible residency budget was not explicitly rejected");
++    file.flush()?;
++    Ok(())
++}
+diff --git a/src/main.rs b/src/main.rs
+index 541a5e83..c1e616b4 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2833,10 +2833,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+             if !pascal { engine.ds_env()?; }
+             let g = engine.open_model(&model)?;
+             if pascal {
+-                anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("qwen35"),
+-                    "experimental Pascal CUDA requires a dense qwen35 model");
+-                anyhow::ensure!(g.tensors.values().all(|t| matches!(t.ty, 0 | 42)),
+-                    "experimental Pascal CUDA requires Q2_0 projections and F32 auxiliary weights");
++                let arch = g.get("general.architecture")?.as_str().context("invalid model architecture")?;
++                anyhow::ensure!(!rusting_strata::config::OWN_ARCHS.contains(&arch),
++                    "experimental Pascal CUDA cannot execute the specialized {arch} model operations");
++                anyhow::ensure!(g.tensors.values().all(|t| matches!(t.ty, 0 | 1 | 8 | 12 | 13 | 14 | 42)),
++                    "experimental Pascal CUDA model contains a tensor format outside the resident CUDA profile");
+             }
+             engine.own_reserve(&g);
+             engine.own_warn(&g);

@@ -97,7 +97,8 @@ host() {
   add lib config::hadamard_rotation_is_the_matrix_product
   add lib config::hadamard_ssm_out_regroups_the_value_heads
   for name in rs04_b_checks_pascal_launch_contract rs05_b_checks_bonsai_prefill_boundary \
-      rs06_h_checks_model_prefill_dispatch_and_extents; do
+      rs06_h_checks_model_prefill_dispatch_and_extents \
+      rs07_g_checks_gqa6_and_integer_ratio_prefill_plans; do
     add lib "$launch::$name"
   done
   for name in rs06_a_allows_compatible_profile_with_other_name_and_size \
@@ -106,7 +107,8 @@ host() {
       rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget \
       rs07_a_streaming_rejects_resident_layers_over_n_layer rs07_a_pack_dense_stream_layout_alignment_and_bounds \
       rs07_classifies_unrecoverable_cuda_errors rs07_ptq_policy_layout_and_budget \
-      rs07_dense_hadamard_widths_and_residency; do
+      rs07_dense_hadamard_widths_and_residency \
+      rs07_g_64_layer_geometry_and_budget rs07_g_rejects_invalid_generalized_geometry; do
     add lib "$model::$name"
   done
   for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
@@ -136,6 +138,7 @@ isolated() {
   kernel state "$kernels::pascal_delta_state"
   kernel prefill "$prefill::rs04_b_checks_pascal_tiled_prefill"
   kernel decode "$attn::rs06_h_checks_decode_geometry_matrix"
+  kernel decode "$attn::rs07_g_checks_decode_gqa_6_and_odd_ratios"
   kernel kv "$attn::rs03_e_checks_fp16_kv_and_decode"
   kernel attention "$prefill::rs05_b_bonsai_attention_dispatch"
   kernel attention "$prefill::rs06_h_checks_bonsai_dispatch_extended_context"
@@ -146,10 +149,13 @@ isolated() {
     kernel attention-segment "$prefill::rs07_checks_16_4_model_dispatch"
   else
     kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
+    kernel attention "$prefill::rs07_g_checks_24_4_model_dispatch"
   fi
   kernel hadamard "$kernels::rs07_hadamard_4096"
   kernel hadamard "$kernels::rs07_hadamard_distinct_widths"
+  kernel hadamard "$kernels::rs07_g_hadamard_1024_target_widths"
   kernel state "$kernels::rs07_delta_state_16_32"
+  kernel state "$kernels::rs07_g_delta_state_16_48"
   if [[ $group == attention-16-4 ]]; then
     kernel attention-16-4 "$prefill::pascal_attention_16_4"
   fi
@@ -171,7 +177,9 @@ safety() {
   fi
   kernel hadamard "$kernels::rs07_hadamard_4096" "$tool" L3
   kernel hadamard "$kernels::rs07_hadamard_distinct_widths" "$tool" L3
+  kernel hadamard "$kernels::rs07_g_hadamard_1024_target_widths" "$tool" L3
   kernel state "$kernels::rs07_delta_state_16_32" "$tool" L3
+  kernel state "$kernels::rs07_g_delta_state_16_48" "$tool" L3
   # These fixtures have no shared-memory exchange or barriers.
   case $tool in racecheck|synccheck) local selected=NA ;; *) local selected=$tool ;; esac
   kernel add "$cuda::rs03_b_executes_pascal_add" "$selected" L3
@@ -181,11 +189,14 @@ safety() {
 for stage in $stages; do
   if [[ $group == rs07-ptq-integration ]]; then
     case $stage in
-      L2) add gpu "$model::rs07_ptq_mixed_inference" - "$group" ;;
+      L2)
+        add gpu "$model::rs07_ptq_mixed_inference" - "$group"
+        add gpu "$model::rs07_g_ptq_mixed_inference_24_4_48" - "$group" ;;
       L3)
         for tool in memcheck initcheck racecheck synccheck; do
           [[ $sanitizer == all || $sanitizer == "$tool" ]] || continue
           add gpu "$model::rs07_ptq_mixed_inference" "$tool" "$group"
+          add gpu "$model::rs07_g_ptq_mixed_inference_24_4_48" "$tool" "$group"
         done ;;
       *) die "rs07-ptq-integration supports L2 and L3" ;;
     esac
